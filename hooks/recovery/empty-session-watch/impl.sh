@@ -27,16 +27,25 @@ if [[ "$TOTAL" -le "$LAST" ]]; then
   silent "no new empty-session"
 fi
 
-NEW="$(tail -n $(( TOTAL - LAST )) "$VIO" | jq -s -c '.' 2>/dev/null || echo '[]')"
-if [[ "$NEW" == "[]" || -z "$NEW" ]]; then
-  silent "unreadable"
+# 이력 로그의 새 줄 중, 지금도 유효한 후보(.empty)만 콘솔에 알린다(#1).
+# 로그에 남았어도 그 사이 dispatched/abandoned 되어 empty_sessions.json 의 .empty 에서
+# 빠진 채팅은 해결된 것이므로 깨우지 않는다. seen 커서는 필터된 줄까지 포함해 전진한다.
+CURRENT="$KEYRING_BUS_ROOT/state/empty_sessions.json"
+NEW="$(tail -n $(( TOTAL - LAST )) "$VIO" \
+  | jq -s -c --slurpfile cur "$CURRENT" '
+      ($cur[0].empty // []) as $live
+      | map(select(.chat_id as $c | ($live | map(.chat_id) | index($c)) != null))
+    ' 2>/dev/null || echo '[]')"
+
+if [[ "$KEYRING_HOOK_DRY_RUN:-0" != "1" ]]; then
+  printf '%s' "$TOTAL" > "$SEEN"
 fi
 
-if [[ "$KEYRING_HOOK_DRY_RUN" != "1" ]]; then
-  printf '%s' "$TOTAL" > "$SEEN"
+if [[ "$NEW" == "[]" || -z "$NEW" ]]; then
+  silent "no new unresolved empty-session"
 fi
 
 PAYLOAD="$(jq -cn --argjson total "$TOTAL" --argjson last "$LAST" --argjson items "$NEW" \
   '{total:$total, previous:$last, empty_sessions:$items}')"
 log "empty sessions detected" "$PAYLOAD"
-wake "빈 세션(브리프 미전달) 의심 $(( TOTAL - LAST ))건" "$PAYLOAD"
+wake "빈 세션(브리프 미전달) 의심 $(printf '%s' "$NEW" | jq 'length')건" "$PAYLOAD"
