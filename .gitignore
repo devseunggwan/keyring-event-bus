@@ -1,0 +1,16 @@
+# 런타임 산출물 — 절대 공개 금지
+state/
+logs/
+redpanda-data/
+redpanda-coredump/
+lib/
+__pycache__/
+*.pyc
+
+# 비밀값
+*.env
+.env
+*.pid
+
+# 개인 환경 파일
+notes/
