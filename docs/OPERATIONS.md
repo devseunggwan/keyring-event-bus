@@ -101,6 +101,38 @@ blocked, and what alternatives remain. Only transient conditions (timeout,
 broker not yet up, dropped gateway) justify another try, and then only after
 changing something.
 
+## Merge gate: CodeRabbit review before merge
+
+No PR is merged before its CodeRabbit review is collected and classified.
+The bot appears as `coderabbitai` / `coderabbitai[bot]`.
+
+1. **Collect** every review signal on the PR:
+   - inline comments: `GET repos/{o}/{r}/pulls/{n}/comments`
+   - review bodies:  `GET repos/{o}/{r}/pulls/{n}/reviews`
+   - general thread: `GET repos/{o}/{r}/issues/{n}/comments`
+   Skip a signal if the bot did not post it.
+2. **Classify** each finding:
+   - **반드시 반영** — bug, security, data-integrity, logic defect (typically
+     tagged `Major`/`Critical`). Must fix before merge.
+   - **반영 권장** — quality, robustness, maintainability (`Minor` with a real
+     effect). Fix if cheap; otherwise record why it is deferred.
+   - **무시 가능** — style, false positive, or already handled elsewhere. Note
+     the one-line reason.
+3. **Must-fix present → do not merge.** Fix on the PR branch, push, and wait for
+   the re-review. Do not dismiss the bot review to bypass a must-fix.
+4. **Only minor/deferred or false positives → merge**, with one line per item
+   saying why it is not blocking.
+5. **Review still `in_progress` → wait** for it to finish. Cap the wait at 15
+   minutes; after that, report the PR state instead of hanging.
+6. **Rate-limited / `skipping` / `neutral` is NOT approval.** If CodeRabbit could
+   not run (e.g. "Review rate limited"), the review did not happen — say so
+   plainly. Merge only on an explicit owner authorization for that case, never
+   by reading a skipped check as a pass.
+
+One PR is owned by one chat. Do not edit another chat's PR branch; if two chats
+share a checkout, work in an isolated clone so commits do not land on the wrong
+branch.
+
 ## Not covered here
 
 Deployment-specific chat ids, decision numbers, and the console's own handoff
