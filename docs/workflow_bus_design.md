@@ -145,12 +145,18 @@ The part where a person used to dig through a queue file from memory is gone.
 
 ## 7. Failure recovery
 
-- **Offset pointers**: read position and *processed* position are separate.
-  `dispatched.jsonl` is the source of truth for "this was handed out"; the
-  processed pointer (`$KEYRING_HOOK_STATE/orchestrator_dispatch.processed.json`)
-  advances only to the **contiguous point** where a `task_id` is actually
-  recorded there (or the record is a test prefix). These live in the home dir and
-  survive a VM replacement.
+- **Offset pointers**: read position and processed position are separate.
+  `dispatched.jsonl` is the source of truth for "this was handed out". The
+  dispatch watcher keeps three things in `$KEYRING_HOOK_STATE`:
+  - `orchestrator_dispatch.read.json` — how far it has read (advances with what
+    was read, independent of processing, so one stuck task cannot hide a later
+    one);
+  - `orchestrator_dispatch.pending.json` — the durable list of queued events not
+    yet recorded in `dispatched.jsonl`;
+  - `orchestrator_dispatch.processed.json` — display value (per partition, the
+    lowest pending offset, or the read position when nothing is pending).
+
+  These live in the home dir and survive a VM replacement.
 - **Restart**: `scripts/start-all.sh` (Redpanda + bridge). Hooks resume from the
   runtime.
 - **No loss on a lost wake (fixed 2026-12-05)**: the previous dispatch hook

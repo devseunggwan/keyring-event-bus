@@ -6,17 +6,22 @@ high_watermark 로 전진시켰다. 그래서 콘솔이 알림을 받고 실제 
 브리프 전달 + record-dispatch)을 마치기 전에 어떤 이유로든 처리되지 않으면 그
 이벤트는 영구히 재알림되지 않았다. "알림"을 "처리 완료"로 취급한 구조였다.
 
-이 엔진은 **읽은 위치와 처리 완료 위치를 분리**한다.
+**구조(읽기/처리/pending 분리)**:
+- 읽기 위치(`orchestrator_dispatch.read.json`): 어디까지 읽었는가. **처리와 무관**하게
+  읽은 만큼 전진한다. 그래서 offset 0 의 한 작업이 막혀도 offset 500 의 새 작업을
+  계속 읽어 pending 에 넣는다(한 작업이 뒤 작업을 가리지 않는다).
+- pending 집합(`orchestrator_dispatch.pending.json`): 아직 dispatched.jsonl 에 기록되지
+  않은 queued 이벤트의 **내구성 있는 목록**. 매 폴 재알림 판정은 이 집합 위에서 한다.
+  배분이 기록되면(dispatched.jsonl) 또는 테스트 접두이면 집합에서 뺀다.
+- 처리 완료 포인터(`orchestrator_dispatch.processed.json`): 표시용. 각 파티션에서
+  pending 중 가장 작은 offset(없으면 읽기 위치) = 그 아래는 모두 처리됨.
 
-- 처리 완료 위치(`orchestrator_dispatch.processed.json`, 파티션별 next offset):
-  그 오프셋까지의 모든 이벤트가 실제로 배분됐다(dispatched.jsonl 에 task_id 가
-  있다) 또는 테스트 레코드라 건너뛰었다고 확인된 **연속 지점**까지만 전진한다.
-- 그래서 미배분 이벤트는 매 폴마다 다시 읽혀 다시 wake 된다(유실 없음).
-  idempotency 는 dispatched.jsonl 로 유지된다(이미 배분된 건 다시 안 알림).
+dispatched.jsonl 이 회전(.1)돼도 이미 배분된 task_id 를 계속 알아보도록 회전본도 읽는다.
 
 재알림 관리: 정상 대기 중에는 REWAKE_SECS 간격으로만 다시 알리고, 최초 발견 후
 FAILURE_GRACE_SECS 가 지나도 배분되지 않으면 `dispatch_failures` 로 '배분 실패'를
 표시한 뒤 FAILURE_REWAKE_SECS 간격으로만 다시 알린다(무한 10초 재알림 방지 + 유실 방지).
+진행 중(pending) 항목의 재알림 상태는 크기 상한으로 지우지 않는다(오래된 것만 정리).
 
 출력(한 줄 JSON):
   {"decision":"wake","reason":"...","payload":{...}}  또는
@@ -52,9 +57,10 @@ CONSUME_NEW = os.path.join(SCRIPTS, "consume_new.py")
 
 HOOK_STATE_DIR = os.environ.get("KEYRING_HOOK_STATE") or os.environ.get("HATCH_HOOK_STATE_DIR") \
     or os.path.expanduser("~/.config/keyring/hook-state")
+READ = os.path.join(HOOK_STATE_DIR, "orchestrator_dispatch.read.json")
+PENDING = os.path.join(HOOK_STATE_DIR, "orchestrator_dispatch.pending.json")
 PROCESSED = os.path.join(HOOK_STATE_DIR, "orchestrator_dispatch.processed.json")
 LEGACY = os.path.join(HOOK_STATE_DIR, "orchestrator_dispatch.parts.json")
-RETRIES = os.path.join(HOOK_STATE_DIR, "orchestrator_dispatch.retries.json")
 
 TOPIC = os.environ.get("DISPATCH_TOPIC", "orchestration.dispatch")
 BROKERS = os.environ.get("RPK_BROKERS", "127.0.0.1:9092")
@@ -64,6 +70,7 @@ FAILURE_GRACE_SECS = int(os.environ.get("DISPATCH_FAILURE_GRACE_SECS", "300"))  
 REWAKE_SECS = int(os.environ.get("DISPATCH_REWAKE_SECS", "120"))          # 대기 중 재알림 최소 간격(10초 폴 스팸 방지)
 FAILURE_REWAKE_SECS = int(os.environ.get("DISPATCH_FAILURE_REWAKE_SECS", "900"))  # 실패 표시 뒤 재알림 간격
 MAX_READ = 500
+PENDING_MAX_AGE_SECS = int(os.environ.get("DISPATCH_PENDING_MAX_AGE_SECS", str(7 * 24 * 3600)))  # 오래된 pending 정리(안전 상한)
 
 # 검증용 접두. `req-` 는 실제 디스코드 요청의 정식 접두라 여기에 넣지 않는다
 # (`req-filter-` 같은 값도 하드코딩하지 않는다 — 검증용은 test-/e2e-/audit-/verify 접두를 쓴다).
@@ -116,12 +123,12 @@ def partition_hw(topic: str) -> dict[str, int]:
         return {}
 
 
-def read_new(processed: dict[str, int]) -> list[dict]:
-    """consume_new.py 로 processed..hw 구간을 읽는다(읽기 전용, 상태 갱신 없음)."""
+def read_new(read: dict[str, int]) -> list[dict]:
+    """consume_new.py 로 read..hw 구간을 읽는다(읽기 전용, 상태 갱신 없음)."""
     fd, tmp = tempfile.mkstemp(suffix=".json")
     try:
         with os.fdopen(fd, "w") as f:
-            json.dump(processed, f)
+            json.dump(read, f)
         p = subprocess.run([sys.executable, CONSUME_NEW, TOPIC, tmp, "--max", str(MAX_READ)],
                            capture_output=True, env=dict(os.environ, RPK_BROKERS=BROKERS))
     finally:
@@ -149,23 +156,30 @@ def read_new(processed: dict[str, int]) -> list[dict]:
     return out
 
 
-def dispatched_ids() -> set[str]:
-    ids = set()
+def _iter_lines(path: str):
     try:
-        with open(DISPATCHED) as f:
+        with open(path) as f:
             for line in f:
                 line = line.strip()
-                if not line:
-                    continue
-                try:
-                    r = json.loads(line)
-                except Exception:
-                    continue
-                tid = r.get("task_id")
-                if tid:
-                    ids.add(tid)
+                if line:
+                    yield line
     except FileNotFoundError:
-        pass
+        return
+
+
+def dispatched_ids() -> set[str]:
+    """이미 배분된 task_id 집합. dispatched.jsonl 과 회전본(.1)을 함께 읽어
+    회전 이후에도 이미 배분된 작업을 다시 알리지 않는다."""
+    ids = set()
+    for path in (DISPATCHED + ".1", DISPATCHED):
+        for line in _iter_lines(path):
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            tid = r.get("task_id")
+            if tid:
+                ids.add(tid)
     return ids
 
 
@@ -178,101 +192,122 @@ def main() -> int:
         print(json.dumps({"decision": "silent", "reason": "redpanda unreachable"}, ensure_ascii=False))
         return 0
 
-    # 처리 완료 포인터. 최초 실행 시에는 레거시(parts.json)를 신뢰하지 않고
-    # 0 부터 다시 읽는다. 이미 배분된 건 dispatched.jsonl 로 걸러지므로 안전하고,
-    # 레거시 포인터가 이미 지나가 버린 미배분 건(유실)을 되살린다.
-    if os.path.exists(PROCESSED):
-        processed = {str(k): int(v) for k, v in load_json(PROCESSED, {}).items()}
+    # 읽기 위치. 최초 실행: processed 가 있으면 거기서부터(이미 읽은 구간 재읽기 방지),
+    # 없으면 0 부터. 이미 배분된 건 dispatched.jsonl(.1) 로 걸러지므로 안전하다.
+    if os.path.exists(READ):
+        read = {str(k): int(v) for k, v in load_json(READ, {}).items()}
+    elif os.path.exists(PROCESSED):
+        read = {str(k): int(v) for k, v in load_json(PROCESSED, {}).items()}
     else:
-        processed = {}  # 마이그레이션: 0 부터. idempotency 는 dispatched.jsonl 이 담당.
-    previous = dict(processed)
+        read = {}
+    read_previous = dict(read)
 
-    events = read_new(processed)
-    if not events:
-        print(json.dumps({"decision": "silent", "reason": "no new dispatch"}, ensure_ascii=False))
-        return 0
-
+    events = read_new(read)
     done = dispatched_ids()
 
-    # 파티션별로 정렬, '연속 처리 완료' 지점까지만 포인터를 전진시킨다.
-    by_part: dict[str, list[dict]] = {}
+    # pending 집합을 로드(내구성). key = "part:offset".
+    raw_pending = load_json(PENDING, [])
+    pending: dict[str, dict] = {}
+    if isinstance(raw_pending, list):
+        for e in raw_pending:
+            if isinstance(e, dict) and e.get("partition") is not None and e.get("offset") is not None:
+                pending[f"{e['partition']}:{e['offset']}"] = e
+
+    now = time.time()
+    now_iso = datetime.now(KST).isoformat()
+
+    # 1) 새로 읽은 이벤트를 읽기 위치에 반영하고 pending 에 반영한다.
     for ev in events:
-        by_part.setdefault(str(ev.get("partition")), []).append(ev)
+        part = str(ev.get("partition"))
+        offset = int(ev.get("offset", 0))
+        # 읽은 만큼 읽기 위치 전진(처리와 무관). 여러 개면 최대값으로.
+        read[part] = max(read.get(part, 0), offset + 1)
+        key = f"{part}:{offset}"
+        val = ev.get("value") or {}
+        tid = val.get("task_id") or ""
+        # 이미 배분됐거나 테스트 레코드 → pending 에 넣지 않는다.
+        if tid and (tid in done or is_test(tid)):
+            pending.pop(key, None)
+            continue
+        # queued 만 배분 대상(닫힘 등은 제외).
+        if val.get("state") != "queued":
+            pending.pop(key, None)
+            continue
+        if key not in pending:
+            pending[key] = {
+                "partition": ev.get("partition"),
+                "offset": ev.get("offset"),
+                "value": val,
+                "first_seen": now,
+                "first_seen_iso": now_iso,
+                "count": 0,
+                "last_wake": 0,
+                "last_failure_wake": 0,
+                "flagged": False,
+            }
 
-    retries = {} if dry else load_json(RETRIES, {})
-    if not isinstance(retries, dict):
-        retries = {}
+    # 2) pending 에서 '이미 배분됨/테스트' 로 바뀐 항목을 뺀다(폴 사이에 배분된 것).
+    for key in list(pending):
+        tid = (pending[key].get("value") or {}).get("task_id") or ""
+        if tid and (tid in done or is_test(tid)):
+            pending.pop(key, None)
 
-    pending: list[dict] = []
-    for part, evs in by_part.items():
-        evs.sort(key=lambda e: int(e.get("offset", 0)))
-        stop_advance = False
-        for ev in evs:
-            tid = (ev.get("value") or {}).get("task_id") or ""
-            offset = int(ev.get("offset", 0))
-            ok = bool(tid) and (tid in done or is_test(tid))
-            if ok:
-                # 이미 배분됐거나 테스트 레코드 → 배분 대상 아님.
-                if not stop_advance:
-                    processed[part] = offset + 1
-                retries.pop(tid, None)  # 배분 완료 → 재알림 카운트 정리
-                continue
-            stop_advance = True
-            # 미배분: state=queued 만 배분 대상(닫힘 등은 제외).
-            if (ev.get("value") or {}).get("state") == "queued":
-                pending.append(ev)
+    # 3) 처리 완료 포인터(표시용): 각 파티션에서 pending 중 최소 offset, 없으면 읽기 위치.
+    min_pending: dict[str, int] = {}
+    for e in pending.values():
+        part = str(e.get("partition"))
+        off = int(e.get("offset", 0))
+        if part not in min_pending or off < min_pending[part]:
+            min_pending[part] = off
+    processed: dict[str, int] = {}
+    for part in set(list(read.keys()) + list(min_pending.keys())):
+        if part in min_pending:
+            processed[part] = min_pending[part]
+        else:
+            processed[part] = read.get(part, 0)
+
+    # 4) 재알림 관리(진행 중 pending 위에서).
+    retry_info, failures = {}, []
+    pending_now: list[dict] = []
+    for key, e in pending.items():
+        tid = (e.get("value") or {}).get("task_id") or ""
+        first_seen = _epoch(e.get("first_seen"), now)
+        e["first_seen"] = first_seen
+        e.setdefault("first_seen_iso", now_iso)
+        age = now - first_seen
+        if age >= FAILURE_GRACE_SECS:
+            e["flagged"] = True
+            failures.append({"task_id": tid, "wake_count": int(e.get("count", 0)),
+                             "first_seen": e.get("first_seen_iso"), "age_secs": int(age)})
+            if now - _epoch(e.get("last_failure_wake"), 0) < FAILURE_REWAKE_SECS:
+                continue  # 실패 재알림 간격 전 → 이번 폴 조용히 넘김
+            e["last_failure_wake"] = now
+        else:
+            if now - _epoch(e.get("last_wake"), 0) < REWAKE_SECS:
+                continue  # 정상 대기: 최근에 알렸으면 이번 폴은 건너뛴다(10초 스팸 방지).
+        e["count"] = int(e.get("count", 0)) + 1
+        e["last_wake"] = now
+        retry_info[tid] = e["count"]
+        pending_now.append({"partition": e.get("partition"), "offset": e.get("offset"),
+                            "value": e.get("value")})
+
+    # 5) 오래된 pending 정리(안전 상한). 진행 중 항목을 크기로 지우지 않는다 —
+    #    PENDING_MAX_AGE_SECS 를 넘긴 것만 정리한다(정상 대기·실패 표시 모두 보존).
+    for key in list(pending):
+        first_seen = _epoch(pending[key].get("first_seen"), now)
+        if now - first_seen > PENDING_MAX_AGE_SECS:
+            pending.pop(key, None)
 
     if not dry:
+        save_json(READ, read)
+        save_json(PENDING, list(pending.values()))
         save_json(PROCESSED, processed)
 
     if not pending:
         print(json.dumps({"decision": "silent", "reason": "all already dispatched",
-                          "payload": {"high_watermark": hw, "previous": previous}},
+                          "payload": {"high_watermark": hw, "previous": read_previous}},
                          ensure_ascii=False))
         return 0
-
-    # 재알림 관리
-    #  - 유예(FAILURE_GRACE_SECS) 안: 정상 배분 진행 중 → REWAKE_SECS 간격으로만 재알림
-    #  - 유예를 넘겨도 배분 안 됨: '배분 실패'로 표시 → FAILURE_REWAKE_SECS 간격 재알림
-    now = time.time()
-    now_iso = datetime.now(KST).isoformat()
-    retry_info, failures = {}, []
-    pending_now: list[dict] = []
-    for ev in pending:
-        tid = (ev.get("value") or {}).get("task_id") or ""
-        r = retries.get(tid)
-        if not isinstance(r, dict) or not r:
-            r = {"count": 0, "first_seen": now, "first_seen_iso": now_iso}
-        r["first_seen"] = _epoch(r.get("first_seen"), now)
-        r.setdefault("first_seen_iso", now_iso)
-        age = now - r["first_seen"]
-        if age >= FAILURE_GRACE_SECS:
-            # 배분 실패로 본다.
-            r["flagged"] = True
-            failures.append({"task_id": tid, "wake_count": int(r.get("count", 0)),
-                             "first_seen": r.get("first_seen_iso"),
-                             "age_secs": int(age)})
-            if now - _epoch(r.get("last_failure_wake"), 0) < FAILURE_REWAKE_SECS:
-                retries[tid] = r
-                continue  # 실패 재알림 간격 전 → 이번 폴 조용히 넘김
-            r["last_failure_wake"] = now
-        else:
-            # 정상 대기: 최근에 알렸으면 이번 폴은 건너뛴다(10초 스팸 방지).
-            if now - _epoch(r.get("last_wake"), 0) < REWAKE_SECS:
-                retries[tid] = r
-                continue
-        r["count"] = int(r.get("count", 0)) + 1
-        r["last_wake"] = now
-        retries[tid] = r
-        retry_info[tid] = r["count"]
-        pending_now.append(ev)
-
-    if not dry:
-        # 오래된 task_id 정리(200개 상한).
-        if len(retries) > 200:
-            for k in sorted(retries, key=lambda x: retries[x].get("first_seen", 0))[:-200]:
-                retries.pop(k, None)
-        save_json(RETRIES, retries)
 
     if not pending_now:
         print(json.dumps({"decision": "silent",
@@ -287,7 +322,7 @@ def main() -> int:
 
     payload = {
         "high_watermark": hw,
-        "previous": previous,
+        "previous": read_previous,
         "processed": processed,
         "dispatch_events": pending_now,
         "retry": retry_info,
