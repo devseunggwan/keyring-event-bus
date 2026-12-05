@@ -43,12 +43,14 @@ KST = timezone(timedelta(hours=9))
 LOCK = os.path.join(STATE, ".dispatched.lock")
 
 
-def emit_chat_event(task_id: str, event: str, chat_id: str, note: str = "") -> None:
+def emit_chat_event(task_id: str, event: str, chat_id: str, note: str = "") -> bool:
+    """chat_events 발행. 성공하면 True, 실패하면 False(호출자가 재시도/실패 보고)."""
     helper = os.path.join(ROOT, "scripts", "chat_event.py")
     cmd = [sys.executable, helper, task_id, event, chat_id]
     if note:
         cmd += ["--note", note]
-    subprocess.run(cmd, capture_output=True, env=dict(os.environ, RPK_BROKERS=BROKERS))
+    p = subprocess.run(cmd, capture_output=True, env=dict(os.environ, RPK_BROKERS=BROKERS))
+    return p.returncode == 0
 
 
 def already_dispatched(task_id: str, chat_id: str) -> bool:
@@ -115,8 +117,18 @@ def main() -> int:
 
     os.makedirs(STATE, exist_ok=True)
     if already_dispatched(task_id, chat_id):
+        # 행은 이미 있다. 그러나 이전 호출에서 chat_event 발행이 실패했을 수 있으니
+        # dispatched 이벤트를 다시 발행한다(멱등: 소비자는 dispatched=True 를 다시 세울 뿐).
+        # 발행까지 실패하면 성공으로 보고하지 않고 재시도를 유도한다(#15).
+        published = emit_chat_event(task_id, "dispatched", chat_id, note=note)
+        if not published:
+            print(json.dumps({"recorded": False, "reason": "already_but_event_publish_failed",
+                              "task_id": task_id, "chat_id": chat_id,
+                              "hint": "dispatched 행은 있으나 chat_events 발행 실패. 다시 호출하면 재발행을 시도한다."},
+                             ensure_ascii=False))
+            return 1
         print(json.dumps({"recorded": False, "reason": "already", "task_id": task_id,
-                          "chat_id": chat_id}, ensure_ascii=False))
+                          "chat_id": chat_id, "event_republished": True}, ensure_ascii=False))
         return 0
 
     entry = {
@@ -149,7 +161,15 @@ def main() -> int:
             except Exception:
                 pass
 
-    emit_chat_event(task_id, "dispatched", chat_id, note=note)
+    # 행을 먼저 남기고 이벤트를 발행한다. 이벤트 발행이 실패하면 실패로 보고해,
+    # 다음 호출이 'already' 경로에서 이벤트를 재발행하게 한다(행 중복 없이).
+    published = emit_chat_event(task_id, "dispatched", chat_id, note=note)
+    if not published:
+        print(json.dumps({"recorded": True, "reason": "event_publish_failed",
+                          "task_id": task_id, "chat_id": chat_id,
+                          "hint": "dispatched 행은 기록됨. 다시 호출하면 chat_events 발행을 재시도한다."},
+                         ensure_ascii=False))
+        return 1
     print(json.dumps({"recorded": True, "task_id": task_id, "chat_id": chat_id},
                      ensure_ascii=False))
     return 0
