@@ -9,6 +9,13 @@ orchestration.chat_events 토픽을 오프셋 포인터로 따라가며 채팅 �
 chat_events 에 dispatched 가 없으면 "구 기록(버스 이전)"이라 후보에서 제외한다
 (과거 정상 배분을 빈 세션으로 오탐하지 않기 위함).
 
+동시성·원자성(2026-12-05 리뷰 반영):
+- main() 전체를 배타적 flock 으로 감싼다. 스냅샷(console_snapshot.sh)과 이 훅이 동시에
+  이 스크립트를 돌려도, 한 실행이 다른 실행의 생애 갱신을 낡은 맵으로 덮어쓰지 않는다.
+- **생애 상태를 오프셋보다 먼저 저장한다.** 오프셋만 전진하고 생애가 유실되면 그 채팅은
+  영원히 감지되지 않는다. 순서를 life → offsets 로 둬서, 중간에 죽어도 다음 실행이
+  같은 이벤트를 다시 처리한다(멱등).
+
 출력: state/empty_sessions.json
   {generated_at, empty:[{task_id, chat_id, age_secs, reason}], counts:{...}}
   state/empty_sessions.jsonl (신규 후보 append 로그, 중복 방지)
@@ -17,6 +24,7 @@ chat_events 에 dispatched 가 없으면 "구 기록(버스 이전)"이라 후�
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -39,6 +47,7 @@ LIFE = os.path.join(STATE, "chat_lifecycle.json")
 OUT = os.path.join(STATE, "empty_sessions.json")
 OUT_LOG = os.path.join(STATE, "empty_sessions.jsonl")
 DISPATCHED = os.path.join(STATE, "dispatched.jsonl")
+LOCK = os.path.join(STATE, "empty_session_scan.lock")
 BROKERS = os.environ.get("RPK_BROKERS", "127.0.0.1:9092")
 KST = timezone(timedelta(hours=9))
 
@@ -93,31 +102,38 @@ def consume_new(offs: dict) -> list[dict]:
     return out
 
 
-def dispatched_pairs() -> set:
-    """dispatched.jsonl 에 기록된 (task_id, chat_id) 쌍(구 기록 교차검증용)."""
-    s = set()
+def _iter_lines(path: str):
     try:
-        with open(DISPATCHED) as f:
+        with open(path) as f:
             for line in f:
                 line = line.strip()
-                if not line:
-                    continue
-                try:
-                    r = json.loads(line)
-                except Exception:
-                    continue
-                if r.get("chat_id"):
-                    s.add((r.get("task_id"), r.get("chat_id")))
+                if line:
+                    yield line
     except FileNotFoundError:
-        pass
+        return
+
+
+def dispatched_pairs() -> set:
+    """dispatched.jsonl(+회전본 .1) 에 기록된 (task_id, chat_id) 쌍(구 기록 교차검증용)."""
+    s = set()
+    for path in (DISPATCHED + ".1", DISPATCHED):
+        for line in _iter_lines(path):
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            if r.get("chat_id"):
+                s.add((r.get("task_id"), r.get("chat_id")))
     return s
 
 
-def main() -> int:
+def _run_locked() -> int:
+    """flock 을 잡은 상태에서 실행되는 본체."""
     os.makedirs(STATE, exist_ok=True)
     offs = load_json(OFFS, {})
     life = load_json(LIFE, {})  # chat_id -> {task_id, created_ts, dispatched, closed, abandoned}
 
+    changed_life = False
     for rec in consume_new(offs):
         part = str(rec.get("partition"))
         nxt = int(rec.get("offset", 0)) + 1
@@ -138,10 +154,14 @@ def main() -> int:
             elif event == "abandoned":
                 ent["abandoned"] = True
             life[chat_id] = ent
+            changed_life = True
         offs[part] = nxt
-        save_json(OFFS, offs)
 
-    save_json(LIFE, life)
+    # **순서 중요**: 생애 상태를 먼저 저장하고, 그다음 오프셋을 저장한다.
+    # 중간에 죽어도 오프셋이 앞서지 않으므로 다음 실행이 같은 이벤트를 다시 처리한다(멱등).
+    if changed_life:
+        save_json(LIFE, life)
+    save_json(OFFS, offs)
 
     now = datetime.now(KST)
     known_pairs = dispatched_pairs()
@@ -173,19 +193,13 @@ def main() -> int:
         empty.append({"task_id": ent.get("task_id"), "chat_id": chat_id,
                       "age_secs": int(age), "reason": "created without dispatched"})
 
-    # 신규 후보만 로그에 남긴다
+    # 신규 후보만 로그에 남긴다(락 안이라 prev 읽기→append 가 원자적).
     prev = set()
-    try:
-        with open(OUT_LOG) as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        prev.add(json.loads(line).get("chat_id"))
-                    except Exception:
-                        pass
-    except FileNotFoundError:
-        pass
+    for line in _iter_lines(OUT_LOG):
+        try:
+            prev.add(json.loads(line).get("chat_id"))
+        except Exception:
+            pass
     with open(OUT_LOG, "a") as f:
         for e in empty:
             if e["chat_id"] not in prev:
@@ -202,6 +216,17 @@ def main() -> int:
     else:
         print(f"empty_sessions: none (created={counts['created']} dispatched={counts['dispatched']})")
     return 0
+
+
+def main() -> int:
+    os.makedirs(STATE, exist_ok=True)
+    # 스냅샷과 훅이 동시에 돌아도 한 번에 하나만: 낡은 맵으로 덮어쓰는 유실을 막는다.
+    with open(LOCK, "w") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        try:
+            return _run_locked()
+        finally:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
 
 
 if __name__ == "__main__":
