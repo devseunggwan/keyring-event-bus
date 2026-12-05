@@ -22,3 +22,12 @@ if [[ $((NOW - LAST)) -ge 600 ]]; then
   AOUT="$(python3 "$ROOT/scripts/audit_missing_questions.py" 2>&1 || true)"
   echo "$AOUT"
 fi
+
+# 유지보수(로그 로테이션·stale pid·오래된 backup): 하루 1회만.
+MSTAMP="$ROOT/state/maintenance_last_run"
+MLAST=$(cat "$MSTAMP" 2>/dev/null || echo 0)
+if [[ $((NOW - MLAST)) -ge 86400 ]]; then
+  echo "$NOW" > "$MSTAMP"
+  MOUT="$("$ROOT/scripts/maintenance.sh" 2>&1 || true)"
+  echo "$MOUT"
+fi
