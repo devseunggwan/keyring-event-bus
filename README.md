@@ -1,2 +1,63 @@
 # keyring-event-bus
-Event bus for Keyring.
+
+An event-bus orchestration harness on a single local Redpanda node. Work
+requests land on a topic, get a lane from triage, are dispatched to side chats,
+and come back as results — and every step that needs the user's decision goes
+out to Discord instead of being asked in a chat.
+
+## Layout
+
+```
+scripts/          runtime scripts (pipeline, dispatch, router, bridge, recovery)
+hooks/            polling hooks: manifest.json + <role>/<name>/{impl.sh,spec.md}
+skills/           SKILL.md specs for the recurring workflows
+conf/             redpanda.yaml
+docs/             operations, workflow-bus design, hook index
+tests/            checks that run without a broker
+```
+
+`bin/` is gone. Every path resolves from the checkout root (`KEYRING_BUS_ROOT`),
+so a clone runs where it sits; state and logs go under the checkout's `state/`
+and `logs/`, which `.gitignore` excludes.
+
+## Topics
+
+| Topic | Key | Written by |
+|---|---|---|
+| `orchestration.tasks` | task_id | bridge, console |
+| `orchestration.triage` | task_id | `scripts/triage.sh` |
+| `orchestration.dispatch` | task_id | `scripts/dispatcher.py` |
+| `orchestration.chat_events` | task_id | console |
+| `orchestration.decision_requests` | request_id | dispatcher, console, work chats |
+| `orchestration.decisions` | task_id | `scripts/discord_bridge.py` |
+| `orchestration.results` | task_id | work chats |
+
+Design: [`docs/workflow_bus_design.md`](docs/workflow_bus_design.md).
+
+## Setup
+
+1. Install Redpanda, then adjust the paths in `conf/redpanda.yaml` if your
+   `$HOME` differs from the one it was written for.
+2. Copy `.env.example` to `~/.config/keyring/discord_bot.env`, fill the bot
+   token, guild and user id, and `chmod 600`.
+3. Run `scripts/start-all.sh`.
+4. Register the four hooks from `hooks/manifest.json` in your host runtime with
+   delivery pointed at the console chat.
+
+## Checks
+
+```bash
+scripts/check_manifest.py     # manifest/schema/skills/hook invariants
+tests/run.sh                  # manifest check + shell syntax + python compile
+```
+
+## Security
+
+- The bot token is read from a file into the environment only. It never appears
+  in the repo, logs, or process arguments.
+- `state/`, `logs/`, `redpanda-data/`, `redpanda-coredump/`, `lib/` and `*.env`
+  are runtime artifacts and secrets, excluded by `.gitignore`.
+
+## License
+
+MIT

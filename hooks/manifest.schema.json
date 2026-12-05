@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "./manifest.schema.json",
+  "title": "keyring-event-bus hook manifest",
+  "description": "Structural schema for hooks/manifest.json, the canonical hook registry. Every object level is closed (additionalProperties: false) so a typo'd optional key fails validation instead of being silently absorbed. Validated by scripts/check_manifest.py.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["description", "hooks"],
+  "properties": {
+    "$schema": { "type": "string", "minLength": 1 },
+    "description": { "type": "string", "minLength": 1 },
+    "hooks": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "role", "event", "description", "impl", "poll_interval_secs", "timeout"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "role": {
+            "enum": ["routing", "recovery", "audit"]
+          },
+          "event": { "enum": ["poll"] },
+          "description": { "type": "string", "minLength": 1 },
+          "impl": { "type": "string", "minLength": 1 },
+          "poll_interval_secs": { "type": "integer", "minimum": 1 },
+          "timeout": { "type": "integer", "minimum": 1 },
+          "delivery": { "type": "string", "minLength": 1 },
+          "state_paths": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    }
+  }
+}

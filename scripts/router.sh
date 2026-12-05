@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# 오케스트레이션 라우터 (Redpanda 기반)
+# 사용법:
+#   router.sh publish-task '<json>'      작업 단위를 orchestration.tasks 에 넣는다
+#   router.sh publish-dispatch '<json>'  배분 이벤트를 orchestration.dispatch 에 넣는다
+#   router.sh publish-chat-event '<json>' 사이드 채팅 생애 이벤트를 orchestration.chat_events 에 넣는다
+#   router.sh publish-decision '<json>'  결정 답을 orchestration.decisions 에 넣는다
+#   router.sh publish-request '<json>'   결정 질문을 orchestration.decision_requests 에 넣는다(디스코드 스레드로 게시됨)
+#   router.sh publish-result '<json>'    작업 결과를 orchestration.results 에 넣는다
+#   router.sh ask '<json>'               결정 질문을 v2 필드로 올린다(request_id 자동 생성, stdout 으로 id 출력)
+#   router.sh tail <topic> <n>           최근 n개 읽기
+#   router.sh count <topic>              전체 레코드 수
+#
+# 발행 시 task_id 가 있으면 그 값을 레코드 키로 써서 같은 작업의 이벤트가 같은 파티션에 순서대로 들어간다.
+set -euo pipefail
+
+export RPK_BROKERS="${RPK_BROKERS:-127.0.0.1:9092}"
+ROOT="${KEYRING_BUS_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+STATE="$ROOT/state"
+
+cmd="${1:-}"; shift || true
+
+# json 에서 .task_id (없으면 .request_id) 를 키로 뽑는다. 없으면 빈 문자열(랜덤 파티션).
+_key_of() {
+  local j="$1"
+  printf '%s' "$j" | jq -r '(.task_id // .request_id // empty) | tostring' 2>/dev/null || true
+}
+
+# 토픽에 json 을 produce 한다. 키가 있으면 -k 로 넣는다.
+_produce() {
+  local topic="$1" j="$2" k
+  k="$(_key_of "$j")"
+  if [[ -n "$k" ]]; then
+    printf '%s' "$j" | rpk topic produce "$topic" -k "$k" -f '%v' >/dev/null
+  else
+    printf '%s' "$j" | rpk topic produce "$topic" -f '%v' >/dev/null
+  fi
+}
+
+case "$cmd" in
+  publish-task)
+    _produce orchestration.tasks "${1:?json required}"
+    ;;
+  publish-dispatch)
+    _produce orchestration.dispatch "${1:?json required}"
+    ;;
+  publish-chat-event)
+    _produce orchestration.chat_events "${1:?json required}"
+    ;;
+  publish-decision)
+    _produce orchestration.decisions "${1:?json required}"
+    ;;
+  publish-request|publish-decision-request)
+    _produce orchestration.decision_requests "${1:?json required}"
+    ;;
+  publish-result)
+    _produce orchestration.results "${1:?json required}"
+    ;;
+  ask)
+    # 에이전트가 결정 질문을 v2 필드로 채워 올린다. 사용법:
+    #   router.sh ask '<json>'  (title, task_id 필수. why/facts/options[{label,impact}]/recommended/recommended_reason/if_no_decision/deadline/link/session 선택)
+    # request_id 가 없으면 task_id + 시각으로 만든다. dp 다중이면 dp 마다 한 번씩 부르면 된다.
+    J="${1:?json required}"
+    RID="$(printf '%s' "$J" | jq -r '.request_id // empty')"
+    if [[ -z "$RID" ]]; then
+      TID="$(printf '%s' "$J" | jq -r '.task_id // "ask"')"
+      RID="${TID}-$(date +%s)"
+      J="$(printf '%s' "$J" | jq -c --arg r "$RID" '. + {request_id:$r}')"
+    fi
+    _produce orchestration.decision_requests "$J"
+    echo "$RID"
+    ;;
+  tail)
+    topic="${1:?topic required}"; n="${2:-5}"
+    timeout 15 rpk topic consume "$topic" --offset end -n "$n" --format json 2>/dev/null | jq -r '.value'
+    ;;
+  count)
+    topic="${1:?topic required}"
+    timeout 15 rpk topic consume "$topic" --offset start --format json 2>/dev/null | jq -s 'length'
+    ;;
+  *)
+    echo "unknown command: $cmd" >&2; exit 2;;
+esac

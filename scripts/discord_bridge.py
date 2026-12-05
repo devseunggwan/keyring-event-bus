@@ -1,0 +1,1184 @@
+#!/usr/bin/env python3
+"""디스코드 결정 브리지 (Gateway + 버튼 상호작용).
+
+- 채널: `q-keyring` 전용 텍스트 채널 하나 (없으면 만든다)
+- 질문: 채널에 메시지 하나 + 선택지 버튼 + "직접 입력" 버튼
+- 답: 버튼 클릭 또는 직접 입력 모달 → orchestration.decisions 로 전달
+- 답이 끝나면 메시지에서 버튼을 떼고 고른 답을 보여 준 뒤 잠시 후 지운다
+
+REST 는 curl(프록시 환경변수를 그대로 씀), 게이트웨이는 websockets(프록시 경유)를 쓴다.
+토큰은 환경변수 DISCORD_BOT_TOKEN 으로만 받는다.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+import traceback
+import threading
+from datetime import datetime, timezone, timedelta
+from urllib.parse import quote
+
+import websockets
+from websockets.asyncio.client import connect
+
+def _bus_root() -> str:
+    """Harness root: KEYRING_BUS_ROOT if set, else the checkout this file lives in."""
+    env = os.environ.get("KEYRING_BUS_ROOT")
+    if env:
+        return os.path.abspath(os.path.expanduser(env))
+    return str(Path(__file__).resolve().parent.parent)
+
+
+ROOT = _bus_root()
+STATE_PATH = os.path.join(ROOT, "state", "discord_bridge.json")
+BROKERS = os.environ.get("RPK_BROKERS", "127.0.0.1:9092")
+REQ_TOPIC = "orchestration.decision_requests"
+ANS_TOPIC = "orchestration.decisions"
+API = "https://discord.com/api/v10"
+TOKEN = os.environ.get("DISCORD_BOT_TOKEN", "")
+GUILD = os.environ.get("DISCORD_GUILD_ID", "")
+USER_ID = os.environ.get("DISCORD_ASK_USER_ID", "").strip()
+CHANNEL_NAME = os.environ.get("DISCORD_DECISION_CHANNEL", "q-keyring")
+PROXY = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or None
+KST = timezone(timedelta(hours=9))
+DELETE_AFTER_SECS = 90
+THREAD_CLEANUP_SECS = 300   # 답 반영 후 스레드 정리까지 유예 (5분)
+CHANNEL_SWEEP_INTERVAL = 1800   # q-keyring 채널 주기 청소 간격 (30분)
+CHANNEL_KEEP_SECS = 86400       # 봇 메시지 보존 기간 (24시간)
+SWEEP_MAX_DELETE = 50           # 한 번 청소에서 지울 최대 개수 (레이트리밋 방지)
+
+# ---- 결정 질문 맥락 라벨 (요청 본문에서 뽑아 v2 필드로 싣는다)
+CONTEXT_LABELS = {
+    "배경":       ("why",             None),   # 별칭: 왜·이유·background
+    "사실":       ("facts",           "list"), # 별칭: 확인·확인된 사실·facts (여러 줄 누적)
+    "선택지":     ("options",         "list"), # 별칭: 옵션·options
+    "추천":       ("recommended",     "rec"),  # 별칭: recommend — "-" 뒤는 recommended_reason
+    "마감":       ("deadline",        None),   # 별칭: 기한·deadline
+    "안정하면":   ("if_no_decision",  None),   # 별칭: 미결정·if_none
+    "링크":       ("link",            None),   # 별칭: link
+    "원하는 것":  ("goal_prefix",     None),   # 별칭: 목표·goal
+}
+CONTEXT_ALIASES = {
+    "왜": "배경", "이유": "배경", "background": "배경",
+    "확인": "사실", "확인된 사실": "사실", "facts": "사실",
+    "옵션": "선택지", "options": "선택지",
+    "recommend": "추천",
+    "기한": "마감", "deadline": "마감",
+    "미결정": "안정하면", "if_none": "안정하면",
+    "link": "링크",
+    "목표": "원하는 것", "goal": "원하는 것",
+}
+
+
+# ---------------------------------------------------------------- REST (curl)
+
+def api(method: str, path: str, body: dict | None = None) -> tuple[int, dict | list | None]:
+    cmd = ["curl", "-sS", "-m", "20", "-X", method, f"{API}{path}",
+           "-H", f"Authorization: Bot {TOKEN}", "-H", "Content-Type: application/json",
+           "-w", "\n%{http_code}"]
+    if body is not None:
+        cmd += ["-d", json.dumps(body, ensure_ascii=False)]
+    p = subprocess.run(cmd, capture_output=True)
+    out = p.stdout.decode() or ""
+    if "\n" in out:
+        payload, _, code = out.rpartition("\n")
+    else:
+        payload, code = out, "0"
+    try:
+        data = json.loads(payload) if payload.strip() else None
+    except Exception:
+        data = None
+    return int(code or 0), data
+
+
+def api_interaction(interaction_id: str, token: str, body: dict) -> tuple[int, dict | list | None]:
+    cmd = ["curl", "-sS", "-m", "20", "-X", "POST",
+           f"{API}/interactions/{interaction_id}/{token}/callback",
+           "-H", "Content-Type: application/json",
+           "-w", "\n%{http_code}", "-d", json.dumps(body, ensure_ascii=False)]
+    p = subprocess.run(cmd, capture_output=True)
+    out = p.stdout.decode() or ""
+    payload, _, code = out.rpartition("\n") if "\n" in out else (out, "", "0")
+    try:
+        data = json.loads(payload) if payload.strip() else None
+    except Exception:
+        data = None
+    return int(code or 0), data
+
+
+# ---------------------------------------------------------------- state
+
+def load_state() -> dict:
+    try:
+        with open(STATE_PATH) as f:
+            s = json.load(f)
+    except Exception:
+        s = {}
+    s.setdefault("seq", 0)
+    s.setdefault("questions", {})
+    s.setdefault("channel_id", None)
+    s.setdefault("seen_messages", [])
+    s.setdefault("requests", {})
+    s.setdefault("result_offsets", {})
+    return s
+
+
+STATE_LOCK = threading.RLock()
+LOG_PATH = os.path.join(ROOT, "logs", "discord_bridge.log")
+LOG_MAX_BYTES = 5 * 1024 * 1024
+
+
+def rotate_log() -> None:
+    """브리지 로그가 5MB 를 넘으면 한 번만 .1 로 밀고 새로 쓴다."""
+    try:
+        if os.path.getsize(LOG_PATH) < LOG_MAX_BYTES:
+            return
+        os.replace(LOG_PATH, LOG_PATH + ".1")
+        with open(LOG_PATH, "w") as f:
+            f.write("")
+    except Exception:
+        pass
+
+
+def save_state(s: dict) -> None:
+    with STATE_LOCK:
+        os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
+        tmp = STATE_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(s, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, STATE_PATH)
+
+
+# ---------------------------------------------------------------- kafka
+
+def produce(topic: str, payload: dict) -> None:
+    subprocess.run(["rpk", "topic", "produce", topic, "-f", "%v"],
+                   input=json.dumps(payload, ensure_ascii=False).encode(),
+                   env=dict(os.environ, RPK_BROKERS=BROKERS), check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def consume(topic: str) -> list[dict]:
+    """consume_all.sh 로 high_watermark 만큼만 읽어 즉시 끝낸다."""
+    helper = os.path.join(ROOT, "scripts", "consume_all.sh")
+    p = subprocess.run([helper, topic], capture_output=True,
+                       env=dict(os.environ, RPK_BROKERS=BROKERS))
+    out = []
+    for line in (p.stdout.decode() or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+            val = rec.get("value")
+            rec["parsed"] = json.loads(val) if isinstance(val, str) else val
+            out.append(rec)
+        except Exception:
+            continue
+    return out
+
+
+def _decode_stream(text: str) -> list[dict]:
+    """rpk 는 pretty JSON 을 여러 줄로 이어 붙여 낸다. 연속 JSON 객체를 차례로 파싱한다."""
+    dec = json.JSONDecoder()
+    out, i, n = [], 0, len(text)
+    while i < n:
+        while i < n and text[i] in " \t\r\n":
+            i += 1
+        if i >= n:
+            break
+        try:
+            obj, end = dec.raw_decode(text, i)
+        except ValueError:
+            break
+        i = end
+        if isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def partition_hw(topic: str) -> dict[str, int]:
+    """{partition: high_watermark}. 실패하면 빈 dict."""
+    p = subprocess.run(["rpk", "topic", "describe", topic, "--format", "json"],
+                       capture_output=True, env=dict(os.environ, RPK_BROKERS=BROKERS),
+                       timeout=20)
+    try:
+        data = json.loads(p.stdout.decode() or "[]")
+        return {str(x["partition"]): int(x["high_watermark"]) for x in data[0]["partitions"]}
+    except Exception:
+        return {}
+
+
+def consume_new(topic: str, offsets: dict) -> list[dict]:
+    """offsets({partition: next_offset}) 이후의 레코드만 읽는다. 끝나지 않는 consume 을 피한다.
+    오프셋은 건드리지 않는다(호출한 쪽이 처리 성공 뒤 advance 한다)."""
+    hw = partition_hw(topic)
+    if not hw:
+        return []
+    out = []
+    for part, high in hw.items():
+        start = int(offsets.get(part, 0))
+        if high <= start:
+            continue
+        take = min(high - start, 100)
+        cmd = ["rpk", "topic", "consume", topic, "-p", part, "-o", str(start),
+               "-n", str(take), "--format", "json"]
+        p = subprocess.run(cmd, capture_output=True,
+                           env=dict(os.environ, RPK_BROKERS=BROKERS), timeout=20)
+        for rec in _decode_stream(p.stdout.decode() or ""):
+            val = rec.get("value")
+            rec["parsed"] = json.loads(val) if isinstance(val, str) else val
+            out.append(rec)
+    return out
+
+
+# ---------------------------------------------------------------- channel
+
+def ensure_channel(state: dict) -> str | None:
+    cid = state.get("channel_id")
+    if cid:
+        code, ch = api("GET", f"/channels/{cid}")
+        if code == 200 and isinstance(ch, dict):
+            return cid
+        state["channel_id"] = None
+
+    code, chans = api("GET", f"/guilds/{GUILD}/channels")
+    if code != 200 or not isinstance(chans, list):
+        return None
+    for c in chans:
+        if c.get("type") == 0 and c.get("name") == CHANNEL_NAME:
+            state["channel_id"] = c["id"]
+            save_state(state)
+            return c["id"]
+
+    code, ch = api("POST", f"/guilds/{GUILD}/channels",
+                   {"name": CHANNEL_NAME, "type": 0,
+                    "topic": "키링 결정 질문 (버튼으로 답)"})
+    if code in (200, 201) and isinstance(ch, dict):
+        state["channel_id"] = ch["id"]
+        save_state(state)
+        return ch["id"]
+    print(f"channel create failed {code} {ch}", flush=True)
+    return None
+
+
+# ---------------------------------------------------------------- rendering
+
+def option_labels(opts: list) -> list[str]:
+    out = []
+    for o in opts:
+        if isinstance(o, dict):
+            label = o.get("label") or ""
+            note = o.get("note")
+            out.append(f"{label}" + (f": {note}" if note else ""))
+        else:
+            out.append(str(o))
+    return out
+
+
+def option_lines(opts: list) -> list[str]:
+    """텍스트 본문용: '라벨 — impact' (버튼 라벨은 option_labels 를 그대로 쓴다)."""
+    out = []
+    for o in opts:
+        if isinstance(o, dict):
+            lab = (o.get("label") or "").strip()
+            imp = o.get("impact") or o.get("note")
+            out.append(f"{lab} — {imp}" if imp else lab)
+        else:
+            out.append(str(o))
+    return out
+
+
+def parse_context(text: str) -> tuple[str, dict]:
+    """첫 줄=제목, 라벨 줄=컨텍스트, 나머지=goal. 라벨이 없으면 ({}, text) 그대로.
+    확정 라벨(CONTEXT_LABELS/ALIASES)만 인식하고, 모르는 라벨 줄은 goal 에 보존한다.
+    """
+    lines = (text or "").splitlines()
+    if not lines:
+        return "", {}
+    title = lines[0].strip()
+    ctx: dict = {}
+    goal_lines: list[str] = []
+    goal_prefix: list[str] = []
+    facts: list[str] = []
+    opts: list[str] = []
+    for raw in lines[1:]:
+        line = raw.strip()
+        if not line:
+            continue
+        if ":" in line or "：" in line:
+            head, sep, rest = line.replace("：", ":", 1).partition(":")
+            key = head.strip().lower()
+            key = CONTEXT_ALIASES.get(key, head.strip())
+            dest = CONTEXT_LABELS.get(key)
+            rest = rest.strip()
+            if dest:
+                field, kind = dest
+                if kind == "list":
+                    if field == "facts":
+                        facts.append(rest)
+                    elif field == "options":
+                        # "A / B / C" 또는 "- A: 영향" 지원
+                        for part in re.split(r"\s*/\s*", rest) if " / " in rest else [rest]:
+                            part = part.strip().lstrip("-•").strip()
+                            if part:
+                                opts.append(part)
+                elif kind == "rec":
+                    if "-" in rest:
+                        rec, reason = rest.split("-", 1)
+                        ctx["recommended"] = rec.strip()
+                        ctx["recommended_reason"] = reason.strip()
+                    else:
+                        ctx["recommended"] = rest
+                elif field == "goal_prefix":
+                    goal_prefix.append(rest)
+                else:
+                    ctx[field] = rest
+                continue
+        # 모르는 라벨·라벨 없는 줄은 goal 로 보존
+        goal_lines.append(line)
+    if facts:
+        ctx["facts"] = facts
+    if opts:
+        ctx["options"] = [{"label": o.split(":", 1)[0].strip(),
+                           "impact": o.split(":", 1)[1].strip()} if ":" in o else {"label": o}
+                          for o in opts]
+    goal = "\n".join(goal_prefix + goal_lines).strip() or title
+    # [2026-12-05 22:20 「지금 수정」 확정] 원하는 것(goal_prefix) 값이 버려지지 않게 ctx 로 노출.
+    # 원하는 것이 있으면 그것을, 없으면 나머지 goal 텍스트를 ctx["goal"] 로 남긴다.
+    if goal_prefix:
+        ctx["goal"] = "\n".join(goal_prefix).strip()
+    elif goal_lines:
+        ctx["goal"] = "\n".join(goal_lines).strip()
+    return title, ctx
+
+
+def build_message(req: dict, num: int) -> tuple[str, list, str]:
+    """v2 렌더: 섹션 + 예산 배분 + 우선순위 절단. 옛 페이로드(body 만 있는 것)도 그대로 렌더."""
+    TOTAL = 1900
+
+    def _s(v, n):
+        v = (v or "").strip()
+        return v if len(v) <= n else v[:n - 1] + "…"
+
+    title = _s(req.get("title") or "결정 질문", 160)
+    opts = req.get("options") or []
+    labels = option_labels(opts)
+    rec = req.get("recommended")
+
+    lines = [f"<@{USER_ID}> 질문 #{num}", f"**{title}**", ""]
+    used = len("\n".join(lines))
+
+    def add(block, budget):
+        nonlocal used
+        b = _s(block, min(budget, max(0, TOTAL - used - 120)))  # 세션+안내 120자 예약
+        if b:
+            lines.append(b)
+            lines.append("")
+            used = len("\n".join(lines))
+
+    # v2 필드가 있으면 섹션 렌더, 없으면 옛 방식(body)
+    body = (req.get("body") or "").strip()
+    if req.get("goal"):
+        add(f"**원하는 것**\n{req['goal']}", 300)
+    if req.get("why"):
+        add(f"**왜 정해야 하나**\n{req['why']}", 400)
+    elif body:
+        add(body, 400)
+    facts = req.get("facts") or []
+    if facts:
+        add("**확인된 사실**\n" + "\n".join(f"• {f}" for f in facts[:8]), 320)
+    if labels:
+        ol = option_lines(opts)
+        extra = "" if len(ol) <= 9 else "\n(10번째부터는 버튼 없음, 직접 입력)"
+        add("**선택지**\n" + "\n".join(f"{i}. {t}" for i, t in enumerate(ol, 1)) + extra, 400)
+    if rec:
+        blk = f"**추천: {rec}**"
+        if req.get("recommended_reason"):
+            blk += f"\n{req['recommended_reason']}"
+        add(blk, 240)
+    if req.get("if_no_decision"):
+        blk = f"**안 정하면**\n{req['if_no_decision']}"
+        if req.get("deadline"):
+            blk += f"\n⏰ 마감: {req['deadline']}"
+        add(blk, 140)
+    elif req.get("deadline"):
+        add(f"⏰ 마감: {req['deadline']}", 60)
+    link = req.get("link")
+    if link:
+        add(f"참고 링크: {link}", 120)
+    # 절대 자르지 않는 꼬리
+    sess = _s(req.get("session") or req.get("task_id") or "키링 오케스트레이터", 80)
+    lines.append(f"묻는 세션: {sess}")
+    lines.append("아래 버튼으로 고르거나 **직접 입력**을 눌러 답해 주세요.")
+    content = "\n".join(lines)[:TOTAL]
+
+    rid = req["_rid"]
+    rows = []
+    row: list = []
+    for i, label in enumerate(labels[:9]):
+        row.append({"type": 2, "style": 2,
+                    "label": label[:80] or f"선택지 {i+1}",
+                    "custom_id": f"kr:ans:{rid}:{i}"})
+        if len(row) == 5:
+            rows.append({"type": 1, "components": row})
+            row = []
+    row.append({"type": 2, "style": 1, "label": "직접 입력",
+                "custom_id": f"kr:free:{rid}"})
+    rows.append({"type": 1, "components": row})
+    thread_name = f"Q{num} {title}"[:100]
+    return content, rows[:5], thread_name
+
+
+def answered_content(meta: dict, decision: str) -> str:
+    head = f"✅ **{meta.get('title')}** (질문 #{meta.get('num')})"
+    return f"{head}\n답: **{decision[:1500]}**\n전달했습니다. 이 메시지는 곧 사라집니다."
+
+
+# ---------------------------------------------------------------- posting
+
+def post_pending_sync(state: dict) -> None:
+    """decision_requests 토픽을 오프셋 포인터로 따라가며 아직 안 올린 질문만 게시한다."""
+    offs = state.setdefault("req_offsets", {})
+    for rec in consume_new(REQ_TOPIC, offs):
+        req = rec.get("parsed") or {}
+        part = str(rec.get("partition"))
+        nxt = int(rec.get("offset", 0)) + 1
+        rid = str(req.get("request_id") or f"{rec.get('partition')}:{rec.get('offset')}")
+        qs = state["questions"]
+        if rid in qs:
+            if int(offs.get(part, 0)) < nxt:
+                offs[part] = nxt
+                save_state(state)
+            continue
+        ch = ensure_channel(state)
+        if not ch:
+            print("no channel", flush=True)
+            return
+        req["_rid"] = rid
+        # (D) 필수 필드 누락 시 거부 없이 경고 로그만 남기고 게시한다.
+        miss = []
+        if not req.get("why") and not req.get("body"):
+            miss.append("why/body")
+        opts_ = req.get("options") or []
+        if any(isinstance(o, dict) and not o.get("impact") and not o.get("note") for o in opts_):
+            miss.append("options[].impact")
+        if miss:
+            print(f"warn {rid}: 필수 맥락 누락 {miss} (게시는 진행)", flush=True)
+        state["seq"] = int(state.get("seq", 0)) + 1
+        num = 100000 + state["seq"]
+        content, rows, thread_name = build_message(req, num)
+        # 1) q-keyring 채널에 공개 스레드 생성 (앵커 메시지 없이, type 11 = PUBLIC_THREAD)
+        tcode, th = api("POST", f"/channels/{ch}/threads",
+                        {"name": thread_name, "type": 11,
+                         "auto_archive_duration": 10080})
+        if tcode not in (200, 201) or not isinstance(th, dict):
+            print(f"thread create failed {tcode} {th}", flush=True)
+            state["seq"] -= 1
+            return  # 오프셋 미전진 → 다음 폴에서 재시도
+        thread_id = th["id"]
+        # 2) 스레드 안에 폼 + 버튼 게시
+        code, msg = api("POST", f"/channels/{thread_id}/messages",
+                        {"content": content, "components": rows,
+                         "allowed_mentions": {"users": [USER_ID]}})
+        if code not in (200, 201) or not isinstance(msg, dict):
+            print(f"post failed {code} {msg}", flush=True)
+            api("DELETE", f"/channels/{thread_id}")  # 빈 스레드 정리
+            state["seq"] -= 1
+            return  # 오프셋을 올리지 않는다. 다음 폴에서 다시 시도
+        qs[rid] = {
+            "message_id": msg["id"], "channel_id": thread_id,
+            "thread_id": thread_id, "parent_id": ch, "num": num,
+            "title": req.get("title"), "options": req.get("options") or [],
+            "recommended": req.get("recommended"),
+            "task_id": req.get("task_id") or rid,
+            # (B) 답 뒤 스냅샷의 유일한 출처: 게시 시점의 v2 필드 전체를 저장.
+            "context": {k: req.get(k) for k in (
+                "why", "facts", "options", "recommended", "recommended_reason",
+                "if_no_decision", "deadline", "link", "body", "goal") if req.get(k)},
+            "answered": False, "cleaned": False,
+            "created_at": int(time.time()),
+        }
+        offs[part] = nxt
+        save_state(state)
+        print(f"posted {rid} -> #{num} thread {thread_id} msg {msg['id']}", flush=True)
+
+
+async def delete_later(channel_id: str, message_id: str, secs: int) -> None:
+    await asyncio.sleep(secs)
+    code, _ = api("DELETE", f"/channels/{channel_id}/messages/{message_id}")
+    print(f"deleted {message_id} -> {code}", flush=True)
+
+
+def _result_thread_for(state: dict, tid: str, req_msg: dict) -> str | None:
+    """원 요청 메시지에 결과 스레드를 확보한다. 이미 있으면 그 id 를, 없으면 만든다."""
+    rthreads = state.setdefault("result_threads", {})
+    cached = rthreads.get(tid)
+    if cached:
+        # 살아있는지 확인
+        code, ch = api("GET", f"/channels/{cached}")
+        if code == 200 and isinstance(ch, dict):
+            return cached
+        rthreads.pop(tid, None)
+    if not req_msg.get("message_id") or req_msg["message_id"] in ("0", 0):
+        return None
+    name = f"결과 {tid}"[:100]
+    code, th = api("POST",
+                   f"/channels/{req_msg['channel_id']}/messages/{req_msg['message_id']}/threads",
+                   {"name": name, "auto_archive_duration": 10080})
+    if code in (200, 201) and isinstance(th, dict) and th.get("id"):
+        rthreads[tid] = th["id"]
+        save_state(state)
+        print(f"result thread created {tid} -> {th['id']}", flush=True)
+        return th["id"]
+    print(f"result thread create failed {code} {th}", flush=True)
+    return None
+
+
+def _reply_result_sync(state: dict) -> None:
+    """orchestration.results 를 따라가며, 요청(req-*) 결과를 '원 요청 메시지의 스레드'에 올린다.
+    - 질문 스레드가 살아있으면 그 스레드에, 아니면 원 요청 메시지에 스레드를 만들어 그 안에 올린다.
+    - [확인] 버튼 → 결과 스레드 삭제. 안 누르면 24h 뒤 sweep_parent_channel 이 정리(result_threads 추적).
+    """
+    offs = state.setdefault("result_offsets", {})
+    reqs = state.setdefault("requests", {})
+    replied = state.setdefault("replied_results", [])
+    for rec in consume_new("orchestration.results", offs):
+        part = str(rec.get("partition"))
+        nxt = int(rec.get("offset", 0)) + 1
+        res = rec.get("parsed") or {}
+        tid = res.get("task_id") or ""
+        key = f"{part}:{rec.get('offset')}"
+        if not tid.startswith("req-") or tid not in reqs or key in replied:
+            offs[part] = nxt
+            save_state(state)
+            continue
+        meta = reqs[tid]
+        summary = (res.get("summary") or res.get("status") or "").strip()
+        status = res.get("status") or ""
+        icon = "✅" if status == "done" else ("⚠️" if status else "")
+        content = f"{icon} **요청 처리 결과** ({tid})\n{summary[:1700]}\n\n확인하셨으면 아래 **확인** 버튼을 눌러 이 결과 스레드를 정리하세요.".strip()
+        rid = f"res:{tid}:{part}:{rec.get('offset')}"
+        components = [{"type": 1, "components": [
+            {"type": 2, "style": 3, "label": "확인", "custom_id": rid[:100]},
+        ]}]
+        # 대상 스레드 결정: (1) 살아있는 질문 스레드 → (2) 원 요청 메시지에 결과 스레드 생성/재사용
+        target_ch = None
+        is_result_thread = False
+        for q in (state.get("questions") or {}).values():
+            if q.get("task_id") == tid and q.get("thread_id") and not q.get("cleaned"):
+                target_ch = q["thread_id"]
+                break
+        if not target_ch:
+            target_ch = _result_thread_for(state, tid, meta)
+            is_result_thread = bool(target_ch)
+        payload = {"content": content[:1900], "components": components,
+                   "allowed_mentions": {"parse": []}}
+        if not target_ch:
+            # 스레드 생성 불가(원 메시지 없음 등) → 원 요청 메시지 답장으로 폴백
+            target_ch = meta["channel_id"]
+            payload["message_reference"] = {"message_id": meta["message_id"], "fail_if_not_exists": False}
+        code, msg = api("POST", f"/channels/{target_ch}/messages", payload)
+        print(f"replied result {tid} -> {code} (thread {target_ch})", flush=True)
+        if code in (200, 201):
+            replied.append(key)
+            state["replied_results"] = replied[-500:]
+            if isinstance(msg, dict) and msg.get("id"):
+                rm = {"channel_id": target_ch, "message_id": msg["id"]}
+                if is_result_thread:
+                    rm["thread_id"] = target_ch
+                state.setdefault("result_msgs", {})[rid] = rm
+        offs[part] = nxt
+        save_state(state)
+
+
+
+MAX_QUESTIONS = 200
+
+
+def prune_questions(state: dict) -> None:
+    """답이 끝나고 정리된 질문 기록은 최근 것만 남긴다(무한 증가 방지)."""
+    qs = state.get("questions") or {}
+    if len(qs) <= MAX_QUESTIONS:
+        return
+    done = sorted(
+        ((k, v) for k, v in qs.items()
+         if v.get("answered") and v.get("cleaned") and not v.get("cleanup_due")),
+        key=lambda kv: kv[1].get("created_at") or 0,
+    )
+    drop = len(qs) - MAX_QUESTIONS
+    for k, _ in done[:max(0, drop)]:
+        qs.pop(k, None)
+
+
+def mark_answered(rid: str, decision: str, note: str, state: dict) -> None:
+    meta = state["questions"].get(rid)
+    if not meta or meta.get("answered"):
+        return
+    meta["answered"] = True
+    meta["decision"] = decision
+    meta["cleanup_due"] = int(time.time()) + THREAD_CLEANUP_SECS
+    save_state(state)
+    produce(ANS_TOPIC, {
+        "task_id": meta.get("task_id"),
+        "decision": decision,
+        "note": note[:200],
+        "question_no": meta.get("num"),
+        "message_id": meta.get("message_id"),
+        "source": "discord",
+        # (B) 답 뒤 스냅샷: 게시 시점에 저장해 둔 컨텍스트(v2 필드)를 그대로 싣는다.
+        "context": meta.get("context") or {},
+    })
+    api("PATCH", f"/channels/{meta['channel_id']}/messages/{meta['message_id']}",
+        {"content": answered_content(meta, decision), "components": []})
+    # 스레드는 아직 지우지 않고 5분 유예 동안 보관(archive). 폴링이 cleanup_due 지나면 삭제한다.
+    tid = meta.get("thread_id")
+    if tid:
+        api("PATCH", f"/channels/{tid}", {"archived": True})
+    print(f"answered {rid}: {decision} (cleanup in {THREAD_CLEANUP_SECS}s)", flush=True)
+
+
+def delete_thread_and_anchor(state: dict, tid: str, parent_id: str | None = None) -> int:
+    """스레드를 지우고, 그 앵커(스타터) 메시지도 채널에서 지운다.
+    Discord 는 스레드를 지워도 스타터 메시지를 채널에 남긴다(앵커 id == 스레드 id, type 18).
+    200/204=삭제, 404=이미 없음 → 모두 정리 완료로 본다.
+    """
+    code, _ = api("DELETE", f"/channels/{tid}")
+    print(f"cleanup thread {tid} -> {code}", flush=True)
+    # 앵커 메시지: parent 채널에서 thread_id 와 같은 id 의 메시지를 지운다.
+    pid = parent_id or (state.get("questions", {}).get(tid, {}) or {}).get("parent_id") \
+        or state.get("channel_id")
+    mcode = None
+    if pid:
+        mcode, _ = api("DELETE", f"/channels/{pid}/messages/{tid}")
+        print(f"cleanup anchor {tid} in {pid} -> {mcode}", flush=True)
+    ok = code in (200, 204, 404) and (mcode in (200, 204, 404, None))
+    return 0 if ok else -1
+
+
+def cleanup_threads(state: dict) -> None:
+    """cleanup_due 가 지난 스레드를 정리한다. 상태 파일 기반이라 재시작에도 이어진다."""
+    now = int(time.time())
+    qs = state.get("questions") or {}
+    changed = False
+    for rid, meta in list(qs.items()):
+        if not meta.get("answered") or meta.get("cleaned"):
+            continue
+        due = meta.get("cleanup_due")
+        if due is None or int(due) > now:
+            continue
+        tid = meta.get("thread_id")
+        if tid:
+            ok = delete_thread_and_anchor(state, tid, meta.get("parent_id")) == 0
+            if ok:
+                meta["cleaned"] = True
+                meta.pop("cleanup_due", None)
+                changed = True
+        else:
+            # 스레드가 없던 옛 질문: 폼 메시지(앵커)라도 지운다
+            code, _ = api("DELETE", f"/channels/{meta['channel_id']}/messages/{meta['message_id']}")
+            print(f"cleanup anchor-only {meta['message_id']} ({rid}) -> {code}", flush=True)
+            if code in (200, 204, 404):
+                meta["cleaned"] = True
+                meta.pop("cleanup_due", None)
+                changed = True
+    if changed:
+        save_state(state)
+
+
+def sweep_parent_channel(state: dict, bot_id: str | None, force: bool = False) -> None:
+    """q-keyring 부모 채널의 봇 잡글(접수 안내·결과 답장·고아 스레드 앵커 등)을 청소한다.
+    - 사용자 글과 **다른 시스템 스레드/메시지는 절대 건드리지 않는다**(화이트리스트로 우리 것만).
+    - 정리 대상: ① 우리 봇 메시지 중 questions·requests·result_msgs 에 없는 것,
+      ② Q\\d{6}·Q999999·Q8888xx 같은 테스트/질문 접두 봇 앵커.
+    - CHANNEL_KEEP_SECS(24h) 지난 것만(force=True 면 나이 무시), 한 번에 최대 SWEEP_MAX_DELETE.
+    - last_channel_sweep 를 상태 파일에 저장 → 재시작에도 이어진다.
+    """
+    ch = state.get("channel_id")
+    if not ch or not bot_id:
+        return
+    now = int(time.time())
+    last = int(state.get("last_channel_sweep") or 0)
+    if not force and now - last < CHANNEL_SWEEP_INTERVAL:
+        return
+    # 보존 집합: 진행 중 요청 원문, 추적 중인 질문/결과 메시지
+    keep_msgs: set[str] = set()
+    for meta in (state.get("requests") or {}).values():
+        if meta.get("message_id"):
+            keep_msgs.add(str(meta["message_id"]))
+    for meta in (state.get("questions") or {}).values():
+        # 정리 완료(cleaned)된 질문의 앵커는 보존하지 않는다 — 고아 앵커가 남는 원인.
+        if meta.get("cleaned"):
+            continue
+        if meta.get("message_id"):
+            keep_msgs.add(str(meta["message_id"]))
+        if meta.get("thread_id"):
+            keep_msgs.add(str(meta["thread_id"]))  # 앵커 id == thread id
+    for rm in (state.get("result_msgs") or {}).values():
+        if rm.get("message_id"):
+            keep_msgs.add(str(rm["message_id"]))
+        if rm.get("thread_id"):
+            keep_msgs.add(str(rm["thread_id"]))
+    # 우리 것(다른 시스템 제외) — 다른 시스템 스레드 id 는 상태에 없으므로 keep 에 안 들어가지만,
+    # 화이트리스트로 우리가 만든 흔적(Q접두·접수·결과)만 지운다.
+    OUR_MARK = re.compile(r"^(Q\d{6}|Q999999|Q8888\d{2}|✅ \*\*요청 처리 결과\*\*|접수했습니다\.|결과 )")
+    code, msgs = api("GET", f"/channels/{ch}/messages?limit=100")
+    if code != 200 or not isinstance(msgs, list):
+        return
+    deleted = 0
+    for m in msgs:
+        if deleted >= SWEEP_MAX_DELETE:
+            break
+        a = m.get("author") or {}
+        if not a.get("bot") or str(a.get("id")) != str(bot_id):
+            continue  # 우리 봇 메시지만
+        mid = str(m.get("id"))
+        if mid in keep_msgs:
+            continue
+        content = (m.get("content") or "")
+        # 우리 흔적으로 보이는 것만(다른 시스템 봇 메시지 보호). type 18 = 스레드 스타터.
+        if not (m.get("type") == 18 or OUR_MARK.match(content)):
+            continue
+        try:
+            created_ms = (int(mid) >> 22) + 1420070400000
+        except Exception:
+            continue
+        if not force and now - created_ms / 1000 < CHANNEL_KEEP_SECS:
+            continue  # 최근 24h 보존
+        dcode, _ = api("DELETE", f"/channels/{ch}/messages/{mid}")
+        print(f"channel sweep delete {mid} -> {dcode} :: {content[:36]}", flush=True)
+        if dcode in (200, 204, 404):
+            deleted += 1
+        time.sleep(0.3)  # 레이트리밋 완화
+    state["last_channel_sweep"] = now
+    save_state(state)
+    print(f"channel sweep: deleted {deleted} old bot msgs", flush=True)
+    # 결과 스레드도 24h 규칙으로 정리(확인 버튼 안 누른 것). 앵커 메시지도 함께 지운다.
+    rthreads = state.get("result_threads") or {}
+    for tid, th in list(rthreads.items()):
+        try:
+            created_ms = (int(th) >> 22) + 1420070400000
+        except Exception:
+            continue
+        if not force and now - created_ms / 1000 < CHANNEL_KEEP_SECS:
+            continue
+        delete_thread_and_anchor(state, th, ch)
+        print(f"result thread sweep {tid} ({th}) done", flush=True)
+        rthreads.pop(tid, None)
+    state["result_threads"] = rthreads
+    save_state(state)
+
+    # 고아 스레드 정리: 우리 부모 채널(ch) 소속 활성 스레드 중 questions 에 없는 것.
+    # 다른 parent_id 는 화이트리스트로 명시적 제외 — 절대 건드리지 않는다.
+    sweep_orphan_threads(state, ch, force=force)
+
+
+def sweep_orphan_threads(state: dict, ch: str, force: bool = False) -> None:
+    """parent 가 우리 q-keyring 채널인 활성 스레드 중 questions/result_threads 에 없는 것을 정리.
+    다른 시스템 parent 는 건드리지 않는다(화이트리스트: ch 만).
+    """
+    guild = GUILD or state.get("guild_id")
+    if not guild:
+        return
+    code, data = api("GET", f"/guilds/{guild}/threads/active")
+    if code != 200 or not isinstance(data, dict):
+        return
+    threads = data.get("threads") or []
+    known = set()
+    for meta in (state.get("questions") or {}).values():
+        if meta.get("thread_id"):
+            known.add(str(meta["thread_id"]))
+    for th in (state.get("result_threads") or {}).values():
+        known.add(str(th))
+    now = int(time.time())
+    removed = 0
+    skipped_other = 0
+    for t in threads:
+        pid = str(t.get("parent_id") or "")
+        if pid != str(ch):
+            skipped_other += 1
+            continue  # 다른 시스템 스레드 — 명시적 제외
+        tid = str(t.get("id"))
+        if tid in known:
+            continue  # 추적 중(미답/진행) 스레드는 보존
+        try:
+            created_ms = (int(tid) >> 22) + 1420070400000
+        except Exception:
+            continue
+        if not force and now - created_ms / 1000 < CHANNEL_KEEP_SECS:
+            continue
+        delete_thread_and_anchor(state, tid, ch)
+        removed += 1
+    print(f"orphan thread sweep: removed {removed}, skipped {skipped_other} other-system", flush=True)
+
+
+def resolve_index(meta: dict, idx: int) -> str:
+    labels = option_labels(meta.get("options") or [])
+    if 0 <= idx < len(labels):
+        return labels[idx]
+    return f"선택지 {idx + 1}"
+
+
+# ---------------------------------------------------------------- gateway
+
+class Bridge:
+    def __init__(self) -> None:
+        self.state = load_state()
+        self.seq: int | None = None
+        self.session_id: str | None = None
+        self.bot_id: str | None = None
+
+    # --- interaction handling
+    async def on_interaction(self, d: dict) -> None:
+        itype = d.get("type")
+        iid, token = d.get("id"), d.get("token")
+        data = d.get("data") or {}
+        cid = data.get("custom_id") or ""
+
+        if itype == 3:  # MESSAGE_COMPONENT
+            # 결과 확인 버튼: 누르면 그 결과 메시지를 지운다.
+            if cid.startswith("res:"):
+                rm = self.state.get("result_msgs", {}).get(cid)
+                api_interaction(iid, token, {"type": 6})  # ACK
+                if rm:
+                    # 결과 스레드면 스레드 자체를 삭제, 아니면 메시지만 삭제.
+                    if rm.get("thread_id"):
+                        delete_thread_and_anchor(self.state, rm["thread_id"], rm.get("parent_id"))
+                        print(f"result ack delete thread {rm['thread_id']} done", flush=True)
+                        # result_threads 추적에서도 제거
+                        for t, th in list(self.state.get("result_threads", {}).items()):
+                            if th == rm["thread_id"]:
+                                self.state["result_threads"].pop(t, None)
+                    else:
+                        code, _ = api("DELETE", f"/channels/{rm['channel_id']}/messages/{rm['message_id']}")
+                        print(f"result ack delete {rm['message_id']} -> {code}", flush=True)
+                    self.state.get("result_msgs", {}).pop(cid, None)
+                    save_state(self.state)
+                return
+            parts = cid.split(":")
+            if len(parts) < 3 or parts[0] != "kr":
+                return
+            kind, rid = parts[1], parts[2]
+            meta = self.state["questions"].get(rid)
+            if not meta:
+                api_interaction(iid, token, {"type": 4, "data": {"content": "이 질문을 찾지 못했습니다.", "flags": 64}})
+                return
+            if meta.get("answered"):
+                api_interaction(iid, token, {"type": 4, "data": {"content": "이미 답한 질문입니다.", "flags": 64}})
+                return
+
+            if kind == "ans":
+                idx = int(parts[3]) if len(parts) > 3 else 0
+                decision = resolve_index(meta, idx)
+                api_interaction(iid, token, {"type": 6})
+                mark_answered(rid, decision, decision, self.state)
+                return
+
+            if kind == "free":
+                modal = {
+                    "type": 9,
+                    "data": {
+                        "title": f"질문 #{meta.get('num')} 답",
+                        "custom_id": f"kr:modal:{rid}",
+                        "components": [{
+                            "type": 1,
+                            "components": [{
+                                "type": 4, "custom_id": "answer", "style": 2,
+                                "label": "답을 적어 주세요",
+                                "min_length": 1, "max_length": 1000, "required": True,
+                            }],
+                        }],
+                    },
+                }
+                api_interaction(iid, token, modal)
+                return
+
+        if itype == 5:  # MODAL_SUBMIT
+            parts = cid.split(":")
+            if len(parts) < 3 or parts[0] != "kr" or parts[1] != "modal":
+                return
+            rid = parts[2]
+            meta = self.state["questions"].get(rid)
+            if not meta:
+                api_interaction(iid, token, {"type": 4, "data": {"content": "이 질문을 찾지 못했습니다.", "flags": 64}})
+                return
+            if meta.get("answered"):
+                api_interaction(iid, token, {"type": 4, "data": {"content": "이미 답한 질문입니다.", "flags": 64}})
+                return
+            text = ""
+            for row in (data.get("components") or []):
+                for comp in (row.get("components") or []):
+                    if comp.get("custom_id") == "answer":
+                        text = (comp.get("value") or "").strip()
+            if not text:
+                api_interaction(iid, token, {"type": 4, "data": {"content": "빈 답은 전달하지 않았습니다.", "flags": 64}})
+                return
+            api_interaction(iid, token, {"type": 4, "data": {"content": f"전달했습니다: {text[:200]}", "flags": 64}})
+            mark_answered(rid, text, text, self.state)
+
+    # --- 요청 입구: q-keyring 채널에 사용자가 쓴 일반 메시지를 작업으로 올린다
+    def _thread_rid(self, ch: str) -> str | None:
+        """이 채널 id 가 우리가 만든 결정 질문 스레드면 그 request_id(rid)를 돌려준다."""
+        for rid, meta in (self.state.get("questions") or {}).items():
+            if str(meta.get("thread_id")) == str(ch):
+                return rid
+        return None
+
+    def _handle_thread_reply(self, ch: str, mid: str, text: str) -> bool:
+        """스레드 안 사용자 텍스트를 그 질문의 결정 답으로 처리한다."""
+        rid = self._thread_rid(ch)
+        if not rid:
+            return False
+        meta = self.state["questions"].get(rid)
+        if not meta or meta.get("answered"):
+            return False  # 이미 답한 스레드는 중복 답 방지
+        text = (text or "").strip()
+        if not text:
+            return False
+        # 봇의 폼/안내 메시지·리액션 등은 여기 오지 않는다(호출부에서 author.bot 제외).
+        mark_answered(rid, text, text, self.state)
+        # 스레드에 짧은 확인
+        api("POST", f"/channels/{ch}/messages", {
+            "content": f"전달했습니다 → **{text[:200]}** (질문 #{meta.get('num')} 답으로 기록, 5분 뒤 이 스레드를 정리합니다.)",
+            "allowed_mentions": {"parse": []},
+        })
+        print(f"thread free-text answer {rid}: {text[:60]}", flush=True)
+        return True
+
+    def on_message(self, d: dict) -> None:
+        author = d.get("author") or {}
+        if author.get("bot"):
+            return
+        if str(author.get("id")) != str(USER_ID):
+            return
+        ch = d.get("channel_id")
+        if not ch:
+            return
+        mid = d.get("id")
+        text = (d.get("content") or "").strip()
+        # MESSAGE_CONTENT intent 가 제한 모드면 게이트웨이 이벤트 본문이 비어 온다.
+        # 그럴 때는 REST 로 그 메시지를 다시 읽어 본문을 채운다.
+        if not text:
+            code, m = api("GET", f"/channels/{ch}/messages/{mid}")
+            if code == 200 and isinstance(m, dict):
+                text = (m.get("content") or "").strip()
+        # 1) 우리가 만든 결정 스레드 안 글이면 → 그 질문의 자유 문장 답으로 처리
+        if self._thread_rid(ch):
+            self._handle_thread_reply(ch, mid, text)
+            return
+        # 2) 부모 채널(q-keyring) 글이면 → 새 작업 요청으로 처리
+        if ch == self.state.get("channel_id"):
+            self._ingest(ch, mid, text)
+
+    def _ingest(self, ch: str, mid: str, text: str) -> bool:
+        """메시지 하나를 작업으로 올린다. 이미 본 메시지면 False."""
+        text = (text or "").strip()
+        if not text:
+            return False
+        seen = self.state.setdefault("seen_messages", [])
+        if mid in seen:
+            return False
+        title, ctx = parse_context(text)
+        title = (title or text.splitlines()[0])[:120]
+        task_id = f"req-{mid}"
+        payload = {
+            "task_id": task_id,
+            "title": title,
+            "goal": text[:4000],
+            "source": "discord",
+            "channel_id": ch,
+            "message_id": mid,
+            "decision_points": [],
+        }
+        if ctx:
+            payload["context"] = ctx
+        produce("orchestration.tasks", payload)
+        seen.append(mid)
+        self.state["seen_messages"] = seen[-500:]
+        # 결과를 원 요청 메시지에 답장하려면 task_id -> (channel, message) 매핑이 필요하다.
+        reqs = self.state.setdefault("requests", {})
+        reqs[task_id] = {"channel_id": ch, "message_id": mid,
+                         "title": title, "created_at": int(time.time())}
+        # 매핑은 최근 500개만 유지
+        if len(reqs) > 500:
+            for k in sorted(reqs, key=lambda x: reqs[x].get("created_at", 0))[:-500]:
+                reqs.pop(k, None)
+        save_state(self.state)
+
+        # 접수 표시: 리액션 + 한 줄 회신
+        api("PUT", f"/channels/{ch}/messages/{mid}/reactions/{quote('👀')}/@me")
+        acode, ack = api("POST", f"/channels/{ch}/messages", {
+            "content": f"접수했습니다. 작업 `{task_id}` 로 버스에 올렸습니다.",
+            "message_reference": {"message_id": mid, "fail_if_not_exists": False},
+        })
+        if acode in (200, 201) and isinstance(ack, dict) and ack.get("id"):
+            reqs[task_id]["ack_msg_id"] = ack["id"]
+            save_state(self.state)
+        print(f"request from discord {mid} -> task {task_id}", flush=True)
+        return True
+
+    def sweep_channel(self) -> None:
+        """게이트웨이가 놓친 메시지를 REST 로 주워온다(백업 입구)."""
+        ch = self.state.get("channel_id")
+        if not ch:
+            return
+        # 1) 부모 채널: 사용자 글 → 새 요청
+        code, msgs = api("GET", f"/channels/{ch}/messages?limit=20")
+        if code == 200 and isinstance(msgs, list):
+            for m in reversed(msgs):
+                a = m.get("author") or {}
+                if a.get("bot") or str(a.get("id")) != str(USER_ID):
+                    continue
+                mid = m.get("id")
+                if not mid:
+                    continue
+                text = (m.get("content") or "").strip()
+                if not text:
+                    continue
+                self._ingest(ch, mid, text)
+        # 2) 우리가 만든 결정 스레드: 미답 스레드의 사용자 자유 문장 답 회수(백업)
+        code, data = api("GET", f"/channels/{ch}/threads/active")
+        if code == 200 and isinstance(data, dict):
+            for t in data.get("threads", []):
+                tid = t.get("id")
+                rid = self._thread_rid(tid) if tid else None
+                if not rid:
+                    continue
+                meta = self.state["questions"].get(rid)
+                if not meta or meta.get("answered"):
+                    continue
+                tc, tmsgs = api("GET", f"/channels/{tid}/messages?limit=10")
+                if tc != 200 or not isinstance(tmsgs, list):
+                    continue
+                for m in reversed(tmsgs):
+                    a = m.get("author") or {}
+                    if a.get("bot") or str(a.get("id")) != str(USER_ID):
+                        continue
+                    text = (m.get("content") or "").strip()
+                    if not text:
+                        continue
+                    self._handle_thread_reply(tid, m.get("id"), text)
+                    break
+
+    # --- main loop
+    async def run(self) -> None:
+        backoff = 3
+        while True:
+            try:
+                async with connect("wss://gateway.discord.gg/?v=10&encoding=json",
+                                   proxy=PROXY, max_size=2 ** 24, open_timeout=30,
+                                   ping_interval=None) as ws:
+                    hello = json.loads(await asyncio.wait_for(ws.recv(), 30))
+                    interval = hello["d"]["heartbeat_interval"] / 1000.0
+                    print(f"gateway hello, heartbeat {interval:.1f}s", flush=True)
+
+                    hb = asyncio.create_task(self.heartbeat(ws, interval))
+                    try:
+                        await ws.send(json.dumps({
+                            "op": 2, "d": {
+                                "token": TOKEN, "intents": (1 << 9) | (1 << 15),
+                                "properties": {"os": "linux", "browser": "keyring", "device": "keyring"},
+                            },
+                        }))
+                        async for raw in ws:
+                            msg = json.loads(raw)
+                            op = msg.get("op")
+                            if op == 0:
+                                self.seq = msg.get("s")
+                                t = msg.get("t")
+                                if t == "READY":
+                                    self.session_id = (msg.get("d") or {}).get("session_id")
+                                    self.bot_id = ((msg.get("d") or {}).get("user") or {}).get("id")
+                                    print(f"READY bot {self.bot_id} session {self.session_id}", flush=True)
+                                    backoff = 3
+                                elif t == "INTERACTION_CREATE":
+                                    try:
+                                        await self.on_interaction(msg.get("d") or {})
+                                    except Exception:
+                                        traceback.print_exc()
+                                elif t == "MESSAGE_CREATE":
+                                    try:
+                                        self.on_message(msg.get("d") or {})
+                                    except Exception:
+                                        traceback.print_exc()
+                            elif op == 11:
+                                pass
+                            elif op == 7:
+                                print("gateway requested reconnect", flush=True)
+                                break
+                            elif op == 9:
+                                print("gateway invalid session", flush=True)
+                                self.session_id = None
+                                await asyncio.sleep(3)
+                                break
+                    finally:
+                        hb.cancel()
+            except Exception as e:
+                print(f"gateway error: {type(e).__name__}: {e}", flush=True)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+
+    async def heartbeat(self, ws, interval: float) -> None:
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                await ws.send(json.dumps({"op": 1, "d": self.seq}))
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            return
+
+    async def poll_requests(self) -> None:
+        while True:
+            try:
+                await asyncio.to_thread(post_pending_sync, self.state)
+            except Exception:
+                traceback.print_exc()
+            try:
+                await asyncio.to_thread(_reply_result_sync, self.state)
+            except Exception:
+                traceback.print_exc()
+            try:
+                await asyncio.to_thread(self.sweep_channel)
+            except Exception:
+                traceback.print_exc()
+            try:
+                await asyncio.to_thread(cleanup_threads, self.state)
+            except Exception:
+                traceback.print_exc()
+            try:
+                await asyncio.to_thread(sweep_parent_channel, self.state, self.bot_id)
+            except Exception:
+                traceback.print_exc()
+            await asyncio.sleep(10)
+
+
+async def main() -> None:
+    if not TOKEN or not GUILD:
+        print("DISCORD_BOT_TOKEN / DISCORD_GUILD_ID missing", file=sys.stderr)
+        sys.exit(2)
+    if not USER_ID:
+        print("DISCORD_ASK_USER_ID is required: set it to the Discord user id "
+              "whose messages are treated as requests.", file=sys.stderr)
+        sys.exit(2)
+    code, me = api("GET", "/users/@me")
+    print(f"logged in: {code} {(me or {}).get('username')}", flush=True)
+    b = Bridge()
+    asyncio.create_task(_log_rotation())
+    await asyncio.gather(b.run(), b.poll_requests())
+
+
+async def _log_rotation() -> None:
+    while True:
+        rotate_log()
+        await asyncio.sleep(600)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
