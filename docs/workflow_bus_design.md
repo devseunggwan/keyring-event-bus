@@ -180,6 +180,23 @@ The part where a person used to dig through a queue file from memory is gone.
   broker returns, reading continues.
 - **Backfill**: when introducing a topic, tasks that existed only in the old
   queue file are published once with `router.sh publish-dispatch`.
+- **Decision-question result reply gap (fixed 2026-12-06)**: `publish-request`
+  decision questions are registered only in `state["questions"]` (keyed by
+  `request_id`, with a `task_id` field) — never in `state["requests"]`. The old
+  `_resolve_request` scanned only `requests`, so a result for a decision question
+  matched nothing: the reply path was skipped and only the result offset
+  advanced. `_resolve_request` now falls back to `questions` (matching both the
+  `request_id` key and the `task_id` field, exact then longest-prefix suffix) and
+  returns `from_questions`. `_reply_result_sync` then replies into that question's
+  `thread_id`. If the thread is already past `cleanup_due` or `cleaned`, it does
+  not post (avoids 404) and only logs.
+- **Thread lifetime vs. result timing (fixed 2026-12-06)**: a 5-minute
+  `cleanup_due` set at answer time was shorter than a slow result, so the thread
+  could be deleted before its result arrived and the reply was lost. Now
+  `mark_answered` sets `result_pending` + `hold_until` (30-minute cap) instead of
+  `cleanup_due`; the thread is kept until `_reply_result_sync` posts the result
+  into it, which then sets `cleanup_due` (+5 min). `cleanup_threads` deletes on
+  `cleanup_due`, or on `hold_until` if no result ever arrives.
 
 ## 8. Retained decisions
 
@@ -204,6 +221,7 @@ The part where a person used to dig through a queue file from memory is gone.
 | `scripts/record_dispatch.py` | new. dispatch record gate (`--verified` required) |
 | `scripts/empty_session_scan.py` | new. created-without-dispatched detector |
 | `scripts/maintenance.sh` | new. log rotation, stale pid, old backup cleanup (daily guard in pipeline) |
+| `tests/decision_result_reply_test.py` | new. regression test for decision-question result reply matching + thread lifetime |
 | `scripts/console_snapshot.sh` | handoff note now carries atomic-dispatch rule + empty-session list |
 | `scripts/discord_bridge.py` | follow-up result suffix matching + `result_msgs` TTL prune |
 | `hooks/routing/dispatch-watch` | queue-line count → dispatch-topic offset pointer (delegates to `dispatch_watch.py`) |
