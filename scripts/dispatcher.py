@@ -94,8 +94,18 @@ def consume_new(offsets: dict) -> list[dict]:
 
 
 def rotate_lines(path: str, max_lines: int) -> None:
-    """텍스트 파일이 max_lines 를 넘으면 최근 max_lines 만 남기고 나머지는 .1 로 보관."""
+    """텍스트 파일이 max_lines 를 넘으면 최근 max_lines 만 남기고 나머지는 .1 로 보관.
+
+    record_dispatch.py 가 dispatched.jsonl 에 append 할 때 잡는 것과 **같은 락**을 잡는다.
+    회전이 그 사이에 append 된 배분 기록을 통째로 잃지 않게 한다(#11).
+    """
+    import fcntl
+    lock_path = os.path.join(STATE, ".dispatched.lock") if os.path.abspath(path) == os.path.abspath(DISPATCHED) \
+        else path + ".lock"
+    lf = None
     try:
+        lf = open(lock_path, "w")
+        fcntl.flock(lf, fcntl.LOCK_EX)
         if not os.path.exists(path):
             return
         with open(path) as f:
@@ -116,6 +126,14 @@ def rotate_lines(path: str, max_lines: int) -> None:
         os.replace(tmp, path)
     except Exception:
         pass
+    finally:
+        if lf is not None:
+            try:
+                import fcntl as _f
+                _f.flock(lf, _f.LOCK_UN)
+                lf.close()
+            except Exception:
+                pass
 
 
 def rotate_queue_files() -> None:
@@ -178,9 +196,27 @@ def decision_requests(task: dict, lane: str, why: str) -> list[dict]:
     return [_v2_extra(base)]
 
 
+def _load_offsets_with_migration() -> dict:
+    """오프셋 파일을 읽는다. 없고 이전 버전의 seen.json 이 있으면 그 항목으로 시드한다(#16).
+    이전 dispatcher 는 state/dispatcher.seen.json 에 처리한 (p:o) 를 모았다."""
+    if os.path.exists(OFFS):
+        return load_json(OFFS, {})
+    legacy = os.path.join(STATE, "dispatcher.seen.json")
+    seed: dict[str, int] = {}
+    for k in load_json(legacy, []) or []:
+        try:
+            p, o = str(k).split(":")
+            seed[str(p)] = max(seed.get(str(p), 0), int(o) + 1)
+        except Exception:
+            continue
+    if seed:
+        save_json(OFFS, seed)
+    return seed
+
+
 def main() -> int:
     os.makedirs(STATE, exist_ok=True)
-    offs = load_json(OFFS, {})
+    offs = _load_offsets_with_migration()
     handled = 0
 
     for rec in consume_new(offs):
