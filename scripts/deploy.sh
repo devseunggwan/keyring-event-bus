@@ -163,7 +163,17 @@ reconcile_bin() {
 
 # ---------- 재기동 + 헬스체크 ----------
 restart_all() {
+  local force="${1:-0}"
   export RPK_BROKERS="127.0.0.1:9092"
+  # 코드가 바뀐 배포(force=1)라면, 실행 중인 장수 프로세스가 옛 코드를 메모리에 들고 있을 수 있다.
+  # start-all.sh 는 '이미 실행 중'이면 건너뛰므로, 파일만 갱신되고 실제 동작은 안 바뀌는 함정이 있다.
+  # 그래서 force 면 유닛을 먼저 내려 start-all.sh 가 실제로 새 코드로 재기동하게 한다.
+  if [[ "$force" == "1" ]]; then
+    log "코드 변경 감지 → 장수 프로세스 강제 재기동(옛 코드 메모리 방지)"
+    systemctl stop praxis-discord-bridge 2>/dev/null || true
+    systemctl stop praxis-redpanda 2>/dev/null || true
+    sleep 2
+  fi
   if [[ -x "$TARGET/scripts/start-all.sh" ]]; then
     ( cd "$TARGET" && KEYRING_BUS_ROOT="$TARGET" "$TARGET/scripts/start-all.sh" ) \
       || { warn "start-all.sh 실패"; return 1; }
@@ -242,16 +252,21 @@ case "$MODE" in
 
   deploy)
     git -C "$REPO" fetch -q origin 2>/dev/null || warn "git fetch 실패(오프라인?) — 로컬 ref 사용"
+    PREV_SHA="$(cat "$CUR_SHA_FILE" 2>/dev/null || true)"
     take_snapshot
     sync_from_ref
-    if restart_all && health_check; then
-      log "배포 성공 — $(cat "$CUR_SHA_FILE") 기동·헬스체크 통과"
+    NEW_SHA="$(cat "$CUR_SHA_FILE" 2>/dev/null || true)"
+    # 코드가 바뀌었으면 강제 재기동(옛 코드가 메모리에 남지 않게). 같으면 멱등 재기동.
+    local_force=0
+    [[ "$PREV_SHA" != "$NEW_SHA" ]] && local_force=1
+    if restart_all "$local_force" && health_check; then
+      log "배포 성공 — $NEW_SHA 기동·헬스체크 통과 (prev=$PREV_SHA, force=$local_force)"
       exit 0
     else
       warn "배포 후 헬스체크 실패 → 자동 롤백"
       restore_snapshot
       reconcile_bin
-      if restart_all && health_check; then
+      if restart_all 1 && health_check; then
         die "배포 실패, 롤백으로 이전 상태 복구함"
       else
         die "배포·롤백 모두 실패 — 수동 복구 필요(docs/DEPLOY.md)"
