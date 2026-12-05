@@ -541,9 +541,34 @@ def _result_thread_for(state: dict, tid: str, req_msg: dict) -> str | None:
     return None
 
 
+def _resolve_request(state: dict, tid: str):
+    """결과의 task_id 를 등록된 요청(task_id -> meta)에 매칭한다.
+
+    후속 작업은 부모 요청의 task_id 에 접미사를 붙여 결과를 발행한다
+    (예: `req-123-fixabc`, `req-123-retry1`). 그래서:
+      1) 정확 일치가 있으면 그것.
+      2) 없으면 `<등록된 task_id>-` 로 시작하는 가장 긴 부모를 고른다
+         (req-A 와 req-A-fix 가 둘 다 등록돼 있으면 긴 쪽 우선 — 엉뚱한 요청 방지).
+    반환: (matched_tid, is_suffix) 또는 (None, False).
+    """
+    reqs = state.get("requests") or {}
+    if tid in reqs:
+        return tid, False
+    best = None
+    for cand in reqs:
+        if not cand:
+            continue
+        if tid.startswith(cand + "-") and (best is None or len(cand) > len(best)):
+            best = cand
+    if best:
+        return best, True
+    return None, False
+
+
 def _reply_result_sync(state: dict) -> None:
     """orchestration.results 를 따라가며, 요청(req-*) 결과를 '원 요청 메시지의 스레드'에 올린다.
     - 질문 스레드가 살아있으면 그 스레드에, 아니면 원 요청 메시지에 스레드를 만들어 그 안에 올린다.
+    - 후속 작업(부모 task_id + 접미사) 결과도 부모 요청 스레드로 모은다(_resolve_request).
     - [확인] 버튼 → 결과 스레드 삭제. 안 누르면 24h 뒤 sweep_parent_channel 이 정리(result_threads 추적).
     """
     offs = state.setdefault("result_offsets", {})
@@ -555,15 +580,23 @@ def _reply_result_sync(state: dict) -> None:
         res = rec.get("parsed") or {}
         tid = res.get("task_id") or ""
         key = f"{part}:{rec.get('offset')}"
-        if not tid.startswith("req-") or tid not in reqs or key in replied:
+        matched_tid, is_suffix = _resolve_request(state, tid)
+        is_request_like = tid.startswith("req-") or tid.startswith("test-") or tid.startswith("e2e-")
+        if not is_request_like or not matched_tid or key in replied:
             offs[part] = nxt
             save_state(state)
             continue
-        meta = reqs[tid]
+        meta = reqs[matched_tid]
         summary = (res.get("summary") or res.get("status") or "").strip()
         status = res.get("status") or ""
         icon = "✅" if status == "done" else ("⚠️" if status else "")
-        content = f"{icon} **요청 처리 결과** ({tid})\n{summary[:1700]}\n\n확인하셨으면 아래 **확인** 버튼을 눌러 이 결과 스레드를 정리하세요.".strip()
+        header = f"{icon} **요청 처리 결과** ({tid})"
+        if is_suffix:
+            parent_title = (meta.get("title") or "").strip()
+            header += f"\n↳ 후속 결과 · 부모 요청: {matched_tid}"
+            if parent_title:
+                header += f" — {parent_title[:120]}"
+        content = f"{header}\n{summary[:1700]}\n\n확인하셨으면 아래 **확인** 버튼을 눌러 이 결과 스레드를 정리하세요.".strip()
         rid = f"res:{tid}:{part}:{rec.get('offset')}"
         components = [{"type": 1, "components": [
             {"type": 2, "style": 3, "label": "확인", "custom_id": rid[:100]},
@@ -572,11 +605,12 @@ def _reply_result_sync(state: dict) -> None:
         target_ch = None
         is_result_thread = False
         for q in (state.get("questions") or {}).values():
-            if q.get("task_id") == tid and q.get("thread_id") and not q.get("cleaned"):
+            if q.get("task_id") in (tid, matched_tid) and q.get("thread_id") and not q.get("cleaned"):
                 target_ch = q["thread_id"]
                 break
         if not target_ch:
-            target_ch = _result_thread_for(state, tid, meta)
+            # 결과 스레드는 부모 요청(task_id) 기준으로 확보 → 후속 결과도 같은 요청 스레드에 모인다
+            target_ch = _result_thread_for(state, matched_tid, meta)
             is_result_thread = bool(target_ch)
         payload = {"content": content[:1900], "components": components,
                    "allowed_mentions": {"parse": []}}
@@ -590,7 +624,7 @@ def _reply_result_sync(state: dict) -> None:
             replied.append(key)
             state["replied_results"] = replied[-500:]
             if isinstance(msg, dict) and msg.get("id"):
-                rm = {"channel_id": target_ch, "message_id": msg["id"]}
+                rm = {"channel_id": target_ch, "message_id": msg["id"], "created_at": int(time.time())}
                 if is_result_thread:
                     rm["thread_id"] = target_ch
                 state.setdefault("result_msgs", {})[rid] = rm
@@ -600,6 +634,8 @@ def _reply_result_sync(state: dict) -> None:
 
 
 MAX_QUESTIONS = 200
+# 결과 메시지 추적(result_msgs)은 '확인' 버튼을 눌러야만 pop 되므로 시간 기준으로도 정리한다.
+RESULT_MSG_TTL_SECS = 24 * 3600  # 24시간 지난 결과 메시지 추적은 정리(메시지 자체는 sweep 이 처리)
 
 
 def prune_questions(state: dict) -> None:
@@ -615,6 +651,33 @@ def prune_questions(state: dict) -> None:
     drop = len(qs) - MAX_QUESTIONS
     for k, _ in done[:max(0, drop)]:
         qs.pop(k, None)
+
+
+def prune_result_msgs(state: dict) -> None:
+    """result_msgs 추적을 시간 기준으로 정리한다(확인 버튼을 안 눌러도 영구 누적되지 않게).
+    - created_at 이 RESULT_MSG_TTL_SECS 를 넘긴 항목은 추적에서 뺀다.
+    - created_at 이 없는 옛 항목(이 패치 이전 기록)은 추적에 남기되, 개수가 너무 많으면
+      오래된 것부터 정리한다. 메시지 삭제는 sweep_parent_channel 이 24h 기준으로 처리한다.
+    """
+    rms = state.get("result_msgs") or {}
+    if not rms:
+        return
+    now = int(time.time())
+    drop = []
+    for rid, rm in rms.items():
+        created = rm.get("created_at")
+        if isinstance(created, (int, float)) and now - int(created) > RESULT_MSG_TTL_SECS:
+            drop.append(rid)
+    # 안전 상한: 500개를 넘으면 오래된 것부터 정리(created_at 없는 것 우선)
+    if len(rms) - len(drop) > 500:
+        remain = sorted(
+            ((rid, rm) for rid, rm in rms.items() if rid not in drop),
+            key=lambda kv: kv[1].get("created_at") or 0,
+        )
+        extra = (len(rms) - len(drop)) - 500
+        drop.extend(rid for rid, _ in remain[:max(0, extra)])
+    for rid in drop:
+        rms.pop(rid, None)
 
 
 def mark_answered(rid: str, decision: str, note: str, state: dict) -> None:
@@ -1156,7 +1219,25 @@ class Bridge:
                 await asyncio.to_thread(sweep_parent_channel, self.state, self.bot_id)
             except Exception:
                 traceback.print_exc()
+            # 무한 증가 방지: 질문 기록(200)·결과 메시지 추적(24h/500)을 주기적으로 정리
+            try:
+                await asyncio.to_thread(_prune_state, self.state)
+            except Exception:
+                traceback.print_exc()
             await asyncio.sleep(10)
+
+
+def _prune_state(state: dict) -> None:
+    """질문 기록·결과 메시지 추적을 정리하고, 실제로 바뀌었으면 상태를 저장한다."""
+    before_q = len(state.get("questions") or {})
+    before_r = len(state.get("result_msgs") or {})
+    prune_questions(state)
+    prune_result_msgs(state)
+    after_q = len(state.get("questions") or {})
+    after_r = len(state.get("result_msgs") or {})
+    if after_q != before_q or after_r != before_r:
+        save_state(state)
+        print(f"prune: questions {before_q}->{after_q}, result_msgs {before_r}->{after_r}", flush=True)
 
 
 async def main() -> None:
