@@ -114,8 +114,8 @@ $open_questions
 
 ## 배분 원자화 규칙 (빈 세션 방지 — 불변)
 - **채팅 생성과 브리프 전달은 한 덩어리로 끝낸다.** chat_create 직후 \`router.sh chat-created <task> <chat>\` 로 created 이벤트를 발행하고, chat_send_message 로 브리프를 보낸 뒤 **chat_read_messages 로 첫 메시지가 실제 있는지 확인**한다.
-- **검증 없이는 dispatched 기록 금지.** 확인되면 \`router.sh record-dispatch <task> <chat>\`(내부 --verified). 확인 안 되면 1회 재시도 후 그 채팅을 \`chat_delete\` 하고 \`router.sh chat-abandoned\` 로 표시한다(빈 껍데기 채팅을 남기지 않는다).
-- 빈 세션 자동 감지: 훅 \`empty-session-watch\`(90초)가 created 후 dispatched 없는 채팅을 이 콘솔로 알린다. 받으면 확인 후 \`chat_delete\` + \`chat-abandoned\`.
+- **검증 없이는 dispatched 기록 금지.** 확인되면 \`router.sh record-dispatch <task> <chat>\`(내부 --verified). 확인 안 되면 1회 재시도 후 그 채팅을 \`chat_delete\` 하고 \`router.sh chat-abandoned <task> <chat>\` 로 표시한다(빈 껍데기 채팅을 남기지 않는다).
+- 빈 세션 자동 감지: 훅 \`empty-session-watch\`(90초)가 created 후 dispatched 없는 채팅을 이 콘솔로 알린다. 받으면 확인 후 \`chat_delete\` + \`router.sh chat-abandoned <task> <chat>\`.
 
 ## 빈 세션 의심 (created 후 dispatched 없음)
 \`\`\`json

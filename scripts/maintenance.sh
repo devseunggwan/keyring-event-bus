@@ -14,14 +14,18 @@ RP_MAX=$((10 * 1024 * 1024))   # 10MB
 BACKUP_KEEP=5                  # 최근 5개 백업 디렉터리만 유지
 
 echo "[maintenance] $(date '+%F %T')"
+fail=0
 
 # 1) redpanda.log 로테이션: 크면 .1 로 밀고 원본은 truncate(copy-truncate 로 fd 보존)
 if [[ -f "$RP_LOG" ]]; then
   sz=$(stat -c %s "$RP_LOG" 2>/dev/null || echo 0)
   if [[ "$sz" -gt "$RP_MAX" ]]; then
-    cp -a "$RP_LOG" "$RP_LOG.1"
-    : > "$RP_LOG"   # 같은 inode 를 비운다 → redpanda 가 계속 append 해도 안전
-    echo "  redpanda.log rotated (${sz}B → .1)"
+    if cp -a "$RP_LOG" "$RP_LOG.1" && : > "$RP_LOG"; then
+      echo "  redpanda.log rotated (${sz}B → .1)"
+    else
+      echo "  redpanda.log rotate FAILED (${sz}B)" >&2
+      fail=1
+    fi
   else
     echo "  redpanda.log ok (${sz}B)"
   fi
@@ -52,3 +56,4 @@ if [[ -d "$STATE/backup" ]]; then
 fi
 
 echo "[maintenance] done"
+exit "$fail"

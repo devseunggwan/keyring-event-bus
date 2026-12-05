@@ -18,17 +18,32 @@ import subprocess
 import sys
 
 BROKERS = os.environ.get("RPK_BROKERS", "127.0.0.1:9092")
+# rpk topic consume 은 high watermark 에서 멈추지 않는다. 파티션에 요청한 개수보다
+# 적은 레코드가 있으면(-n 을 넘겨) 영원히 기다릴 수 있다. 그래서 각 읽기를 시간으로
+# 바운드한다. timeout 으로 끝나도 그때까지 받은 stdout 은 그대로 돌려준다.
+READ_TIMEOUT_SECS = int(os.environ.get("CONSUME_READ_TIMEOUT_SECS", "12"))
 
 
-def _run(cmd):
-    return subprocess.run(cmd, capture_output=True,
-                          env=dict(os.environ, RPK_BROKERS=BROKERS))
+def _run(cmd, timeout=None):
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=timeout,
+                              env=dict(os.environ, RPK_BROKERS=BROKERS))
+    except subprocess.TimeoutExpired as e:
+        # timeout 시 partial stdout 을 살린다(subprocess 가 바이트로 준다).
+        class _R:
+            pass
+        r = _R()
+        r.stdout = e.stdout or b""
+        r.returncode = 124
+        return r
 
 
 def partition_hw(topic: str) -> dict[str, int]:
-    p = _run(["rpk", "topic", "describe", topic, "--format", "json"])
+    # 락을 쥔 채(empty_session_scan) 호출되므로 describe 도 바운드한다(#8).
+    # timeout 시 빈 결과 → 호출부가 조용히 0 처리하고 락이 풀린다.
+    p = _run(["rpk", "topic", "describe", topic, "--format", "json"], timeout=READ_TIMEOUT_SECS)
     try:
-        data = json.loads(p.stdout.decode() or "[]")
+        data = json.loads(p.stdout.decode("utf-8", errors="replace") or "[]")
         return {str(x["partition"]): int(x["high_watermark"]) for x in data[0]["partitions"]}
     except Exception:
         return {}
@@ -86,8 +101,8 @@ def main() -> int:
             continue
         take = min(high - start, mx)
         p = _run(["rpk", "topic", "consume", topic, "-p", part, "-o", str(start),
-                  "-n", str(take), "--format", "json"])
-        for rec in decode_stream(p.stdout.decode() or ""):
+                  "-n", str(take), "--format", "json"], timeout=READ_TIMEOUT_SECS)
+        for rec in decode_stream(p.stdout.decode("utf-8", errors="replace") or ""):
             line = {"partition": int(part), "offset": rec.get("offset"),
                     "value": rec.get("value")}
             sys.stdout.write(json.dumps(line, ensure_ascii=False) + "\n")

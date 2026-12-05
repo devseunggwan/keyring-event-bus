@@ -597,9 +597,12 @@ def _reply_result_sync(state: dict) -> None:
             if parent_title:
                 header += f" — {parent_title[:120]}"
         content = f"{header}\n{summary[:1700]}\n\n확인하셨으면 아래 **확인** 버튼을 눌러 이 결과 스레드를 정리하세요.".strip()
-        rid = f"res:{tid}:{part}:{rec.get('offset')}"
+        # Discord custom_id 는 100자 제한. 긴 task_id 를 넣으면 잘리면서 partition/offset 이
+        # 사라져 서로 다른 결과가 같은 키로 덮인다(#5). 그래서 **task_id 없이** 결과 토픽의
+        # (partition, offset)만으로 만든 짧고 유일한 키를 버튼과 추적에 함께 쓴다.
+        button_cid = f"res:{part}:{rec.get('offset')}"
         components = [{"type": 1, "components": [
-            {"type": 2, "style": 3, "label": "확인", "custom_id": rid[:100]},
+            {"type": 2, "style": 3, "label": "확인", "custom_id": button_cid},
         ]}]
         # 대상 스레드 결정: (1) 살아있는 질문 스레드 → (2) 원 요청 메시지에 결과 스레드 생성/재사용
         target_ch = None
@@ -627,7 +630,8 @@ def _reply_result_sync(state: dict) -> None:
                 rm = {"channel_id": target_ch, "message_id": msg["id"], "created_at": int(time.time())}
                 if is_result_thread:
                     rm["thread_id"] = target_ch
-                state.setdefault("result_msgs", {})[rid] = rm
+                # 버튼 custom_id(잘린 값)로 키를 잡는다 → 클릭 핸들러가 정확히 찾는다(#6).
+                state.setdefault("result_msgs", {})[button_cid] = rm
         offs[part] = nxt
         save_state(state)
 
@@ -823,14 +827,27 @@ def sweep_parent_channel(state: dict, bot_id: str | None, force: bool = False) -
     save_state(state)
     print(f"channel sweep: deleted {deleted} old bot msgs", flush=True)
     # 결과 스레드도 24h 규칙으로 정리(확인 버튼 안 누른 것). 앵커 메시지도 함께 지운다.
+    # 단, 그 스레드에 **최근(24h 이내) 올라온 결과가 있으면** 보류한다(#7).
+    # 오래된 결과 스레드를 재사용해 후속 결과를 붙인 경우, 스레드 생성시각만 보면
+    # 방금 올린 결과까지 함께 지워지므로, result_msgs 의 마지막 post 시각을 함께 본다.
+    last_post_by_thread = {}
+    for rm in (state.get("result_msgs") or {}).values():
+        th = rm.get("thread_id")
+        if th:
+            last_post_by_thread[th] = max(last_post_by_thread.get(th, 0), int(rm.get("created_at") or 0))
     rthreads = state.get("result_threads") or {}
     for tid, th in list(rthreads.items()):
         try:
             created_ms = (int(th) >> 22) + 1420070400000
         except Exception:
             continue
-        if not force and now - created_ms / 1000 < CHANNEL_KEEP_SECS:
-            continue
+        if not force:
+            if now - created_ms / 1000 < CHANNEL_KEEP_SECS:
+                continue
+            # 최근 결과가 이 스레드에 있으면 그 결과의 24h 창이 끝날 때까지 보류.
+            last_post = last_post_by_thread.get(th, 0)
+            if last_post and now - last_post < CHANNEL_KEEP_SECS:
+                continue
         delete_thread_and_anchor(state, th, ch)
         print(f"result thread sweep {tid} ({th}) done", flush=True)
         rthreads.pop(tid, None)
@@ -922,6 +939,17 @@ class Bridge:
                         code, _ = api("DELETE", f"/channels/{rm['channel_id']}/messages/{rm['message_id']}")
                         print(f"result ack delete {rm['message_id']} -> {code}", flush=True)
                     self.state.get("result_msgs", {}).pop(cid, None)
+                    save_state(self.state)
+                else:
+                    # 추적 항목이 evicted 됐어도 버튼은 동작해야 한다(#8).
+                    # 인터랙션에 실린 메시지 정보로 그 메시지를 직접 지운다.
+                    imsg = d.get("message") or {}
+                    mch = imsg.get("channel_id") or (imsg.get("channel") or {}).get("id")
+                    mid = imsg.get("id")
+                    if mch and mid:
+                        code, _ = api("DELETE", f"/channels/{mch}/messages/{mid}")
+                        print(f"result ack delete (untracked) {mid} -> {code}", flush=True)
+                    # 남은 추적(result_threads)에서도 같은 메시지를 가진 항목을 정리
                     save_state(self.state)
                 return
             parts = cid.split(":")
