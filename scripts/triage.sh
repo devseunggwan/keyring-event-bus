@@ -10,7 +10,31 @@ ROOT="${KEYRING_BUS_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 STATE_DIR="$ROOT/state"
 OFFS="$STATE_DIR/triage.offsets.json"
 mkdir -p "$STATE_DIR"
-[[ -f "$OFFS" ]] || echo '{}' > "$OFFS"
+# 업그레이드 마이그레이션(#16): 이전 버전은 state/triage.seen.json 에 처리한 (p:o) 를 모았다.
+# offset 파일이 없고 seen 이 있으면, seen 의 각 (partition:offset) 을 offset+1 로 시드해
+# 이미 처리한 과거 레코드를 다시 triage 하지 않는다(오프셋 방식으로의 1회 이전).
+if [[ ! -f "$OFFS" ]]; then
+  SEEN="$STATE_DIR/triage.seen.json"
+  if [[ -f "$SEEN" ]]; then
+    python3 - "$SEEN" "$OFFS" <<'PY' || echo '{}' > "$OFFS"
+import json, sys
+try:
+    seen = json.load(open(sys.argv[1]))
+except Exception:
+    seen = []
+seed = {}
+for k in seen:
+    try:
+        p, o = str(k).split(":")
+        seed[p] = max(seed.get(p, 0), int(o) + 1)
+    except Exception:
+        pass
+json.dump(seed, open(sys.argv[2], "w"))
+PY
+  else
+    echo '{}' > "$OFFS"
+  fi
+fi
 
 RAW="$(python3 "$ROOT/scripts/consume_new.py" orchestration.tasks "$OFFS" --max 200 2>/dev/null || true)"
 [[ -z "$RAW" ]] && { echo "triage: no new tasks"; exit 0; }
