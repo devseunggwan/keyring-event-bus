@@ -90,11 +90,15 @@ restore_snapshot() {
   local snap="${1:-$(cat "$CUR_SNAP_FILE" 2>/dev/null || true)}"
   [[ -n "$snap" && -d "$snap" ]] || die "복원할 스냅샷이 없음"
   log "스냅샷 복원: $snap"
-  # 현재 코드 디렉터리를 지우고 스냅샷으로 되돌린다(bin 심링크는 스냅샷 내용에 따라 재구성)
+  # 현재 코드 디렉터리를 지우고 스냅샷으로 되돌린다.
+  # 스냅샷에 없던 디렉터리(예: 배포가 새로 만든 scripts/)는 제거해 배포 전 레이아웃으로 되돌린다.
   for d in scripts bin conf docs skills hooks; do
     if [[ -e "$snap/$d" ]]; then
       rm -rf "$TARGET/$d"
       rsync -a "$snap/$d" "$TARGET/"
+    else
+      # 스냅샷에 없는 디렉터리는 배포가 추가한 것일 수 있으니 제거(원래 레이아웃 복원).
+      rm -rf "$TARGET/$d"
     fi
   done
   for f in README.md VERSION ROUTER.md SESSION_START.md .env.example .gitignore; do
