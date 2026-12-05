@@ -20,6 +20,7 @@ Bring finished work back to the console so nothing is left hanging.
 | Hook | Trigger | Spec |
 |------|---------|------|
 | results-watch | poll 15s | [spec](../../hooks/recovery/results-watch/spec.md) |
+| empty-session-watch | poll 90s | [spec](../../hooks/recovery/empty-session-watch/spec.md) |
 
 ## audit
 

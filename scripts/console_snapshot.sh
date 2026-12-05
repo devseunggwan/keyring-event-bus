@@ -47,6 +47,11 @@ recent_results="$("$ROOT/scripts/consume_all.sh" orchestration.results 2>/dev/nu
 open_questions="$(jq -c '[.questions[]? | select(.answered != true)]' "$STATE/discord_bridge.json" 2>/dev/null || echo '[]')"
 [[ -z "$open_questions" || "$open_questions" == "null" ]] && open_questions='[]'
 
+# --- 빈 세션 의심(created 후 dispatched 없음): empty_session_scan 을 한 번 돌려 최신화 ---
+python3 "$ROOT/scripts/empty_session_scan.py" >/dev/null 2>&1 || true
+empty_sessions="$(jq -c '.empty // []' "$STATE/empty_sessions.json" 2>/dev/null || echo '[]')"
+[[ -z "$empty_sessions" || "$empty_sessions" == "null" ]] && empty_sessions='[]'
+
 # --- 인프라 상태 ---
 if timeout 5 rpk cluster health 2>/dev/null | grep -q "Healthy:.*true"; then rp="healthy"; else rp="DOWN"; fi
 if pgrep -f "python3 $ROOT/scripts/discord_bridge.py" >/dev/null; then br="running"; else br="DOWN"; fi
@@ -107,9 +112,18 @@ $open_questions
 3. 훅 2개(\`orchestrator_dispatch_watch\`, \`redpanda_decision_watch\`)의 delivery 가 이 새 콘솔 chat_id 를 가리키는지 확인한다.
 4. 결과는 \`scripts/router.sh publish-result\` 로 남기고, 디스코드 요청(req-*)이면 브리지가 원 요청에 답장으로 붙인다.
 
+## 배분 원자화 규칙 (빈 세션 방지 — 불변)
+- **채팅 생성과 브리프 전달은 한 덩어리로 끝낸다.** chat_create 직후 \`router.sh chat-created <task> <chat>\` 로 created 이벤트를 발행하고, chat_send_message 로 브리프를 보낸 뒤 **chat_read_messages 로 첫 메시지가 실제 있는지 확인**한다.
+- **검증 없이는 dispatched 기록 금지.** 확인되면 \`router.sh record-dispatch <task> <chat>\`(내부 --verified). 확인 안 되면 1회 재시도 후 그 채팅을 \`chat_delete\` 하고 \`router.sh chat-abandoned\` 로 표시한다(빈 껍데기 채팅을 남기지 않는다).
+- 빈 세션 자동 감지: 훅 \`empty-session-watch\`(90초)가 created 후 dispatched 없는 채팅을 이 콘솔로 알린다. 받으면 확인 후 \`chat_delete\` + \`chat-abandoned\`.
+
+## 빈 세션 의심 (created 후 dispatched 없음)
+\`\`\`json
+$empty_sessions
+\`\`\`
+
 ## 참고 경로
 - 라우터 문서: \`docs/OPERATIONS.md\`
-- 상태 디렉터리: \`state/\`
 - 상태 디렉터리: \`state/\`
 - 훅 스크립트: \`~/hooks/scripts/orchestrator_dispatch_watch.sh\`, \`~/hooks/scripts/redpanda_decision_watch.sh\`
 EOF

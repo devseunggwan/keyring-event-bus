@@ -11,6 +11,13 @@
 #   router.sh tail <topic> <n>           최근 n개 읽기
 #   router.sh count <topic>              전체 레코드 수
 #
+#   --- 채팅 생애/배분 원자화 (빈 세션 방지) ---
+#   router.sh chat-created <task_id> <chat_id>       chat_create 직후 created 이벤트 발행
+#   router.sh chat-dispatched <task_id> <chat_id>    브리프 전달 확인 뒤 dispatched 이벤트 발행
+#   router.sh chat-closed <task_id> <chat_id>        정상 정리 시 closed 이벤트 발행
+#   router.sh chat-abandoned <task_id> <chat_id>     브리프 실패로 채팅 지운 경우 abandoned 발행
+#   router.sh record-dispatch <task_id> <chat_id>    검증 게이트: 브리프 전달 확인 뒤에만 기록(--verified 필수)
+#
 # 발행 시 task_id 가 있으면 그 값을 레코드 키로 써서 같은 작업의 이벤트가 같은 파티션에 순서대로 들어간다.
 set -euo pipefail
 
@@ -77,6 +84,14 @@ case "$cmd" in
   count)
     topic="${1:?topic required}"
     timeout 15 rpk topic consume "$topic" --offset start --format json 2>/dev/null | jq -s 'length'
+    ;;
+  chat-created|chat-dispatched|chat-closed|chat-abandoned)
+    ev="${cmd#chat-}"
+    python3 "$ROOT/scripts/chat_event.py" "${1:?task_id required}" "$ev" "${2:?chat_id required}"
+    ;;
+  record-dispatch)
+    # 검증 게이트: 브리프 전달을 확인한 콘솔만 --verified 로 기록한다.
+    python3 "$ROOT/scripts/record_dispatch.py" --verified "$@"
     ;;
   *)
     echo "unknown command: $cmd" >&2; exit 2;;
