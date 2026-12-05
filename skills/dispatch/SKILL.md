@@ -1,0 +1,114 @@
+---
+name: dispatch
+description: >
+  Take a queued task off the dispatch topic and hand it to a fresh side chat,
+  then record the dispatch so the same task is never handed out twice. The
+  console (router) chat runs this whenever a dispatch event says new work is
+  waiting; the console itself never does the work.
+when_to_use: >
+  Triggers on "배분", "위임", "dispatch", "새 작업", "새 요청".
+  Do NOT activate on a decision or approval question — that is the decision
+  skill, which posts to Discord instead of creating a chat.
+verified-against-runtime: true
+runtime-verified-at: 2026-12-05
+runtime-verified-note: "chat_create + chat_send_message round trip on the console chat — a queued req-* task produced a side chat and a dispatched.jsonl row."
+---
+
+# Dispatch
+
+## Overview
+
+A triage verdict is not a delivery. Between "this belongs in the ops lane" and
+"someone is working on it" sits one step only the console can take: creating
+the side chat and handing it the brief. This skill owns that step and the
+record that proves it happened.
+
+**Core principle:** the console hands work out; it never absorbs it.
+
+## When to Use
+
+- A `dispatch-watch` wake lists one or more queued tasks.
+- The user gives the console a new request directly.
+- A task in the queue has no `dispatched.jsonl` row yet.
+
+## Process
+
+### Step 1: Read the queue from the topic, not the file
+
+The file `state/dispatch.queue.jsonl` is a compatibility cache. The truth is
+the `orchestration.dispatch` topic:
+
+```bash
+scripts/consume_all.sh orchestration.dispatch \
+  | jq -r 'select(.value.state=="queued") | .value.task_id'
+```
+
+Done when: every queued `task_id` is listed with its lane.
+
+### Step 2: Drop what is already dispatched
+
+```bash
+jq -r '.task_id' state/dispatched.jsonl 2>/dev/null | sort -u
+```
+
+A `task_id` present in that list is skipped. Decision and external lanes are
+also skipped here — the dispatcher already posted them as questions.
+
+Done when: the remaining list holds only research/build/ops tasks never seen
+before.
+
+### Step 3: Create one fresh side chat per task
+
+`chat_create` with a title that names the task. Do not fork context from the
+console; the console's context is not the task's context.
+
+Done when: you hold a `chat_id` for the task.
+
+### Step 4: Send the brief
+
+`chat_send_message` to that `chat_id`. The brief carries:
+
+- the task's goal, requirements and constraints,
+- the task's `task_id` and the agent's own `chat_id`,
+- the result command:
+
+```bash
+scripts/router.sh publish-result '{"task_id":"<id>","status":"done","summary":"<one line>","chat_id":"<chat_id>"}'
+```
+
+- the rule that a user decision goes out through
+  `scripts/router.sh ask '<json>'`, never as a chat question.
+
+Never include another task's decisions, the user's personal data, or a token.
+
+Done when: the message is delivered.
+
+### Step 5: Record the dispatch
+
+```bash
+printf '%s\n' '{"task_id":"<id>","chat_id":"<chat_id>","dispatched_at":"<iso8601>"}' \
+  >> state/dispatched.jsonl
+scripts/router.sh publish-chat-event '{"task_id":"<id>","event":"dispatched","chat_id":"<chat_id>"}'
+```
+
+Done when: the row exists and the chat event is on the bus.
+
+### Step 6: Report
+
+One line per task: `배분: <task_id> → <chat_id> / lane=<lane>`.
+
+Done when: the console reply lists exactly the tasks it dispatched.
+
+## Error Handling
+
+| Error | Recovery |
+|-------|----------|
+| `chat_create` fails | Leave the task queued; retry on the next wake. Never create a second chat before the first attempt is recorded. |
+| Tool rejects the call (policy, schema, permission) | Do not repeat the same call. Two tries maximum, then stop and report (see the tool-discipline skill). |
+| No result after dispatch | Read `scripts/consume_all.sh orchestration.results`; the `results-watch` hook also wakes the console. |
+
+## Limitations
+
+- The hook worker has no chat tools; only the console can create a side chat.
+- A task dispatched by hand without a `dispatched.jsonl` row will be offered
+  again on the next wake.

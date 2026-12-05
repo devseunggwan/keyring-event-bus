@@ -1,0 +1,16 @@
+# Runtime artifacts — never publish
+state/
+logs/
+redpanda-data/
+redpanda-coredump/
+lib/
+__pycache__/
+*.pyc
+
+# Secrets
+*.env
+.env
+*.pid
+
+# Personal notes
+notes/

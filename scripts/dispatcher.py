@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Triage 결과를 실제 일로 나눈다.
+
+- decision 레인: orchestration.decision_requests 에 넣는다 → 브리지가 디스코드 `q-keyring` 에 버튼과 함께 게시한다.
+- research/build/ops 레인: orchestration.dispatch 토픽에 배분 이벤트(state=queued)를 발행하고,
+  기존 호환을 위해 state/dispatch.queue.jsonl 에도 한 줄 적는다 → 훅(orchestrator_dispatch_watch)이
+  dispatch 토픽 오프셋을 따라가며 새 배분을 깨워 작업 전용 사이드 채팅을 만들고 일을 넘긴다.
+- external 레인: 사용자 승인 없이는 아무것도 하지 않는다. decision_requests 로 승인 질문만 올린다.
+
+처리한 triage 레코드는 state/dispatcher.seen.json 에 (partition:offset) 으로 남긴다.
+dispatch 이벤트에는 idempotency_key(triage:<partition>:<offset>)를 실어 중복 발행을 막는다.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone, timedelta
+
+def _bus_root() -> str:
+    """Harness root: KEYRING_BUS_ROOT if set, else the checkout this file lives in."""
+    env = os.environ.get("KEYRING_BUS_ROOT")
+    if env:
+        return os.path.abspath(os.path.expanduser(env))
+    return str(Path(__file__).resolve().parent.parent)
+
+
+ROOT = _bus_root()
+STATE = os.path.join(ROOT, "state")
+SEEN = os.path.join(STATE, "dispatcher.seen.json")
+QUEUE = os.path.join(STATE, "dispatch.queue.jsonl")
+BROKERS = os.environ.get("RPK_BROKERS", "127.0.0.1:9092")
+KST = timezone(timedelta(hours=9))
+
+
+def load_json(path: str, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(path: str, obj) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def produce(topic: str, payload: dict) -> None:
+    subprocess.run(["rpk", "topic", "produce", topic, "-f", "%v"],
+                   input=json.dumps(payload, ensure_ascii=False).encode(),
+                   env=dict(os.environ, RPK_BROKERS=BROKERS), check=False,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def consume(topic: str) -> list[dict]:
+    """consume_all.sh 로 high_watermark 만큼만 읽어 즉시 끝낸다."""
+    helper = os.path.join(ROOT, "scripts", "consume_all.sh")
+    p = subprocess.run([helper, topic], capture_output=True,
+                       env=dict(os.environ, RPK_BROKERS=BROKERS))
+    out = []
+    for line in (p.stdout.decode() or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+            val = rec.get("value")
+            rec["parsed"] = json.loads(val) if isinstance(val, str) else (val or {})
+            out.append(rec)
+        except Exception:
+            continue
+    return out
+
+
+def decision_requests(task: dict, lane: str, why: str) -> list[dict]:
+    """작업의 결정 지점마다 결정 질문을 만든다. 지점이 없으면 승인 질문 1건.
+    task["context"](사용자 라벨 파싱 결과)가 있으면 v2 필드로 그대로 싣는다.
+    """
+    tid = task.get("task_id") or "unknown"
+    title = task.get("title") or tid
+    dps = task.get("decision_points") or []
+    ctx = task.get("context") or {}
+
+    def _v2_extra(base: dict) -> dict:
+        """v2 필드를 base 에 얹는다(없는 키는 건드리지 않음)."""
+        for k in ("why", "facts", "options", "recommended", "recommended_reason",
+                  "if_no_decision", "deadline", "link"):
+            if ctx.get(k) and not base.get(k):
+                base[k] = ctx[k]
+        return base
+
+    out = []
+    if isinstance(dps, list) and dps:
+        n = len(dps)
+        for i, q in enumerate(dps):
+            if not isinstance(q, dict):
+                continue
+            suffix = f" ({i+1}/{n})" if n > 1 else ""
+            base = {
+                "request_id": f"{tid}-dp{i+1}",
+                "task_id": tid,
+                "title": (q.get("title") or f"{title} — 결정 {i+1}") + suffix,
+                "body": q.get("body") or q.get("question") or why,
+                "options": q.get("options") or [],
+                "recommended": q.get("recommended"),
+                "link": q.get("link"),
+                "session": f"작업 {tid}",
+                # 결정 지점 자체의 v2 필드도 함께
+                "why": q.get("why"), "facts": q.get("facts"),
+                "recommended_reason": q.get("recommended_reason"),
+                "if_no_decision": q.get("if_no_decision"),
+                "deadline": q.get("deadline"),
+                "dp_index": i + 1, "dp_total": n,
+            }
+            out.append(_v2_extra({k: v for k, v in base.items() if v not in (None, "", [])}))
+    if out:
+        return out
+    base = {
+        "request_id": f"{tid}-approve",
+        "task_id": tid,
+        "title": f"{title} — 진행할까요?",
+        "body": why,
+        "options": [{"label": "진행", "note": "맡긴 대로 실행"},
+                    {"label": "보류", "note": "지금은 하지 않음"},
+                    {"label": "취소", "note": "이 작업을 끝냄"}],
+        "recommended": "진행",
+        "session": f"작업 {tid}",
+    }
+    return [_v2_extra(base)]
+
+
+def main() -> int:
+    os.makedirs(STATE, exist_ok=True)
+    seen = load_json(SEEN, [])
+    handled = 0
+
+    for rec in consume("orchestration.triage"):
+        key = f"{rec.get('partition')}:{rec.get('offset')}"
+        if key in seen:
+            continue
+        t = rec.get("parsed") or {}
+        tid = t.get("task_id") or "unknown"
+        lane = (t.get("lane") or "research").strip()
+
+        task = {"task_id": tid, "title": t.get("title") or tid,
+                "decision_points": t.get("decision_points") or [],
+                "context": t.get("context") or {}}
+
+        if lane == "decision":
+            for q in decision_requests(task, lane, t.get("title") or "결정이 필요합니다."):
+                produce("orchestration.decision_requests", q)
+            print(f"dispatch {tid}: decision -> discord", flush=True)
+        elif lane == "external":
+            for q in decision_requests(task, lane, "외부로 나가는 일입니다. 사용자 승인이 필요합니다."):
+                produce("orchestration.decision_requests", q)
+            print(f"dispatch {tid}: external -> approval question", flush=True)
+        else:
+            entry = {"task_id": tid, "lane": lane, "title": task["title"],
+                     "partition": rec.get("partition"), "offset": rec.get("offset"),
+                     "queued_at": datetime.now(KST).isoformat()}
+            # 1) 기존 큐 파일(호환 유지)
+            with open(QUEUE, "a") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            # 2) dispatch 토픽에 배분 이벤트 발행(신규 정식 경로)
+            dispatch_evt = {
+                "task_id": tid,
+                "lane": lane,
+                "title": task["title"],
+                "goal": (task.get("context") or {}).get("goal") or task.get("goal") or "",
+                "decision_points": task.get("decision_points") or [],
+                "context": task.get("context") or {},
+                "state": "queued",
+                "idempotency_key": f"triage:{rec.get('partition')}:{rec.get('offset')}",
+                "source": {"topic": "orchestration.triage",
+                           "partition": rec.get("partition"), "offset": rec.get("offset")},
+                "queued_at": entry["queued_at"],
+                "ts": datetime.now(KST).isoformat(),
+            }
+            produce("orchestration.dispatch", dispatch_evt)
+            print(f"dispatch {tid}: {lane} -> queue + dispatch topic", flush=True)
+
+        seen.append(key)
+        save_json(SEEN, seen)
+        handled += 1
+
+    print(f"dispatcher: {handled} new triage record(s)", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

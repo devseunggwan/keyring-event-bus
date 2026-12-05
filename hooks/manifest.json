@@ -1,0 +1,50 @@
+{
+  "$schema": "./manifest.schema.json",
+  "description": "keyring-event-bus hooks: poll loops that move work through the Redpanda topics and wake the console chat. Each hook lives under hooks/<role>/<name>/ with an impl and a spec; the runtime contract is hooks/README.md.",
+  "hooks": [
+    {
+      "name": "dispatch-watch",
+      "role": "routing",
+      "event": "poll",
+      "description": "Runs the tasks→triage→dispatch pipeline, then follows orchestration.dispatch per partition offset and wakes the console with every queued task that has not been dispatched yet.",
+      "impl": "impl.sh",
+      "poll_interval_secs": 10,
+      "timeout": 600,
+      "delivery": "console side chat",
+      "state_paths": ["KEYRING_HOOK_STATE"]
+    },
+    {
+      "name": "decision-watch",
+      "role": "routing",
+      "event": "poll",
+      "description": "Follows orchestration.decisions per partition offset and wakes the console with each new decision record.",
+      "impl": "impl.sh",
+      "poll_interval_secs": 10,
+      "timeout": 600,
+      "delivery": "console side chat",
+      "state_paths": ["KEYRING_HOOK_STATE"]
+    },
+    {
+      "name": "results-watch",
+      "role": "recovery",
+      "event": "poll",
+      "description": "Follows orchestration.results per partition offset and wakes the console with each new result, so a finished task is surfaced and its work chat gets cleaned up.",
+      "impl": "impl.sh",
+      "poll_interval_secs": 15,
+      "timeout": 600,
+      "delivery": "console side chat",
+      "state_paths": ["KEYRING_HOOK_STATE"]
+    },
+    {
+      "name": "missing-question-watch",
+      "role": "audit",
+      "event": "poll",
+      "description": "Runs the missing-question audit on every poll and wakes the console when a result needs a user decision but no decision request was posted.",
+      "impl": "impl.sh",
+      "poll_interval_secs": 60,
+      "timeout": 600,
+      "delivery": "console side chat",
+      "state_paths": ["KEYRING_HOOK_STATE"]
+    }
+  ]
+}
