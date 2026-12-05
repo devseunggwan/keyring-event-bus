@@ -62,7 +62,14 @@ before.
 `chat_create` with a title that names the task. Do not fork context from the
 console; the console's context is not the task's context.
 
-Done when: you hold a `chat_id` for the task.
+**Emit `created` immediately after `chat_create`** so the empty-session
+detector has a baseline:
+
+```bash
+scripts/router.sh chat-created <task_id> <chat_id>
+```
+
+Done when: you hold a `chat_id` for the task and its `created` event is on the bus.
 
 ### Step 4: Send the brief
 
@@ -83,15 +90,29 @@ Never include another task's decisions, the user's personal data, or a token.
 
 Done when: the message is delivered.
 
-### Step 5: Record the dispatch
+### Step 5: Verify the brief landed, then record the dispatch
+
+`chat_create` and `chat_send_message` are two steps; a failure between them
+leaves an empty shell chat. So **verify before recording**: `chat_read_messages`
+on the `chat_id` and confirm the brief is the first message.
+
+If it is there, record through the gate (the gate refuses without `--verified`):
 
 ```bash
-printf '%s\n' '{"task_id":"<id>","chat_id":"<chat_id>","dispatched_at":"<iso8601>"}' \
-  >> state/dispatched.jsonl
-scripts/router.sh publish-chat-event '{"task_id":"<id>","event":"dispatched","chat_id":"<chat_id>"}'
+scripts/router.sh record-dispatch <task_id> <chat_id>
 ```
 
-Done when: the row exists and the chat event is on the bus.
+This appends a `verified:true` row to `state/dispatched.jsonl` and emits a
+`dispatched` chat event. If the brief is **not** there: retry `chat_send_message`
+once; if it still fails, `chat_delete` the chat and mark it abandoned so it is
+not mistaken for an empty session:
+
+```bash
+scripts/router.sh chat-abandoned <task_id> <chat_id>
+```
+
+Done when: the verified row exists and the `dispatched` event is on the bus, or
+the failed chat was deleted and marked abandoned.
 
 ### Step 6: Report
 
@@ -104,6 +125,7 @@ Done when: the console reply lists exactly the tasks it dispatched.
 | Error | Recovery |
 |-------|----------|
 | `chat_create` fails | Leave the task queued; retry on the next wake. Never create a second chat before the first attempt is recorded. |
+| Brief send fails / brief missing on re-read | Retry `chat_send_message` once, then `chat_delete` the chat and `chat-abandoned`. Do not record it as dispatched. |
 | Tool rejects the call (policy, schema, permission) | Do not repeat the same call. Two tries maximum, then stop and report (see the tool-discipline skill). |
 | No result after dispatch | Read `scripts/consume_all.sh orchestration.results`; the `results-watch` hook also wakes the console. |
 
@@ -111,4 +133,5 @@ Done when: the console reply lists exactly the tasks it dispatched.
 
 - The hook worker has no chat tools; only the console can create a side chat.
 - A task dispatched by hand without a `dispatched.jsonl` row will be offered
-  again on the next wake.
+  again on the next wake (the dispatch pointer only advances on a recorded
+  dispatch).

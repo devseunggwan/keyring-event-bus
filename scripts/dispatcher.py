@@ -3,12 +3,15 @@
 
 - decision 레인: orchestration.decision_requests 에 넣는다 → 브리지가 디스코드 `q-keyring` 에 버튼과 함께 게시한다.
 - research/build/ops 레인: orchestration.dispatch 토픽에 배분 이벤트(state=queued)를 발행하고,
-  기존 호환을 위해 state/dispatch.queue.jsonl 에도 한 줄 적는다 → 훅(orchestrator_dispatch_watch)이
+  기존 호환을 위해 state/dispatch.queue.jsonl 에도 한 줄 적는다 → 훅(dispatch-watch)이
   dispatch 토픽 오프셋을 따라가며 새 배분을 깨워 작업 전용 사이드 채팅을 만들고 일을 넘긴다.
 - external 레인: 사용자 승인 없이는 아무것도 하지 않는다. decision_requests 로 승인 질문만 올린다.
 
-처리한 triage 레코드는 state/dispatcher.seen.json 에 (partition:offset) 으로 남긴다.
+처리한 triage 레코드는 state/dispatcher.triage.offsets.json 파티션 오프셋 포인터로 따라간다
+(매 폴마다 토픽 전체 재읽기 O(n) → 새 레코드만). 처리 성공 후에만 포인터를 전진시킨다.
 dispatch 이벤트에는 idempotency_key(triage:<partition>:<offset>)를 실어 중복 발행을 막는다.
+
+큐 파일(dispatch.queue.jsonl·dispatched.jsonl)은 회전시켜 무한 append 를 막는다(rotate_queue_files).
 """
 from __future__ import annotations
 
@@ -17,7 +20,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import time
 from datetime import datetime, timezone, timedelta
 
 def _bus_root() -> str:
@@ -30,10 +32,23 @@ def _bus_root() -> str:
 
 ROOT = _bus_root()
 STATE = os.path.join(ROOT, "state")
-SEEN = os.path.join(STATE, "dispatcher.seen.json")
+OFFS = os.path.join(STATE, "dispatcher.triage.offsets.json")
 QUEUE = os.path.join(STATE, "dispatch.queue.jsonl")
+DISPATCHED = os.path.join(STATE, "dispatched.jsonl")
 BROKERS = os.environ.get("RPK_BROKERS", "127.0.0.1:9092")
 KST = timezone(timedelta(hours=9))
+
+# 큐/배분 기록 상한: 최근 N줄만 남긴다(무한 append 방지). 초과분은 .1 로 밀어 보관.
+QUEUE_MAX_LINES = 1000
+DISPATCHED_MAX_LINES = 2000
+
+# 검증용 접두. `req-` 는 실제 디스코드 요청의 정식 접두라 여기에 넣지 않는다.
+TEST_PREFIX = ("e2e-", "test-", "test_", "audit-", "audit_", "verify", "smoke", "live-", "probe")
+
+
+def _is_test(tid: str) -> bool:
+    t = (tid or "").lower()
+    return any(t.startswith(p) for p in TEST_PREFIX)
 
 
 def load_json(path: str, default):
@@ -58,11 +73,11 @@ def produce(topic: str, payload: dict) -> None:
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def consume(topic: str) -> list[dict]:
-    """consume_all.sh 로 high_watermark 만큼만 읽어 즉시 끝낸다."""
-    helper = os.path.join(ROOT, "scripts", "consume_all.sh")
-    p = subprocess.run([helper, topic], capture_output=True,
-                       env=dict(os.environ, RPK_BROKERS=BROKERS))
+def consume_new(offsets: dict) -> list[dict]:
+    """consume_new.py 로 새 triage 레코드만 읽는다(오프셋 포인터, 읽기 전용)."""
+    helper = os.path.join(ROOT, "scripts", "consume_new.py")
+    p = subprocess.run([helper, "orchestration.triage", OFFS, "--max", "200"],
+                       capture_output=True, env=dict(os.environ, RPK_BROKERS=BROKERS))
     out = []
     for line in (p.stdout.decode() or "").splitlines():
         line = line.strip()
@@ -78,6 +93,36 @@ def consume(topic: str) -> list[dict]:
     return out
 
 
+def rotate_lines(path: str, max_lines: int) -> None:
+    """텍스트 파일이 max_lines 를 넘으면 최근 max_lines 만 남기고 나머지는 .1 로 보관."""
+    try:
+        if not os.path.exists(path):
+            return
+        with open(path) as f:
+            lines = f.readlines()
+        if len(lines) <= max_lines:
+            return
+        keep = lines[-max_lines:]
+        # 이전 .1 백업은 밀어낸다(한 세대만 보관).
+        try:
+            os.replace(path + ".1", path + ".2")
+        except FileNotFoundError:
+            pass
+        with open(path + ".1", "w") as f:
+            f.writelines(lines[:-max_lines])
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            f.writelines(keep)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def rotate_queue_files() -> None:
+    rotate_lines(QUEUE, QUEUE_MAX_LINES)
+    rotate_lines(DISPATCHED, DISPATCHED_MAX_LINES)
+
+
 def decision_requests(task: dict, lane: str, why: str) -> list[dict]:
     """작업의 결정 지점마다 결정 질문을 만든다. 지점이 없으면 승인 질문 1건.
     task["context"](사용자 라벨 파싱 결과)가 있으면 v2 필드로 그대로 싣는다.
@@ -88,7 +133,6 @@ def decision_requests(task: dict, lane: str, why: str) -> list[dict]:
     ctx = task.get("context") or {}
 
     def _v2_extra(base: dict) -> dict:
-        """v2 필드를 base 에 얹는다(없는 키는 건드리지 않음)."""
         for k in ("why", "facts", "options", "recommended", "recommended_reason",
                   "if_no_decision", "deadline", "link"):
             if ctx.get(k) and not base.get(k):
@@ -111,7 +155,6 @@ def decision_requests(task: dict, lane: str, why: str) -> list[dict]:
                 "recommended": q.get("recommended"),
                 "link": q.get("link"),
                 "session": f"작업 {tid}",
-                # 결정 지점 자체의 v2 필드도 함께
                 "why": q.get("why"), "facts": q.get("facts"),
                 "recommended_reason": q.get("recommended_reason"),
                 "if_no_decision": q.get("if_no_decision"),
@@ -137,16 +180,22 @@ def decision_requests(task: dict, lane: str, why: str) -> list[dict]:
 
 def main() -> int:
     os.makedirs(STATE, exist_ok=True)
-    seen = load_json(SEEN, [])
+    offs = load_json(OFFS, {})
     handled = 0
 
-    for rec in consume("orchestration.triage"):
-        key = f"{rec.get('partition')}:{rec.get('offset')}"
-        if key in seen:
-            continue
+    for rec in consume_new(offs):
+        part = str(rec.get("partition"))
+        nxt = int(rec.get("offset", 0)) + 1
         t = rec.get("parsed") or {}
         tid = t.get("task_id") or "unknown"
         lane = (t.get("lane") or "research").strip()
+
+        # E2E/테스트 레코드는 배분하지 않는다(이미 triage 토픽에 들어온 과거분 방어).
+        if _is_test(tid):
+            print(f"dispatch {tid}: skip test", flush=True)
+            offs[part] = nxt
+            save_json(OFFS, offs)
+            continue
 
         task = {"task_id": tid, "title": t.get("title") or tid,
                 "decision_points": t.get("decision_points") or [],
@@ -185,10 +234,12 @@ def main() -> int:
             produce("orchestration.dispatch", dispatch_evt)
             print(f"dispatch {tid}: {lane} -> queue + dispatch topic", flush=True)
 
-        seen.append(key)
-        save_json(SEEN, seen)
+        # 처리 성공 → 포인터 전진
+        offs[part] = nxt
+        save_json(OFFS, offs)
         handled += 1
 
+    rotate_queue_files()
     print(f"dispatcher: {handled} new triage record(s)", flush=True)
     return 0
 

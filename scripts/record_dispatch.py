@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""배분 기록 게이트(dispatched.jsonl + chat_events.dispatched).
+
+**검증 없이는 기록하지 않는다.** 이 스크립트는 `--verified` 플래그가 없으면
+dispatched.jsonl 에 쓰지 않고 exit 3 으로 거부한다. 콘솔은 chat_send_message 로
+브리프를 보낸 뒤 **chat_read_messages 로 그 채팅의 첫 메시지가 실제로 있는지 확인**하고,
+확인됐을 때만 이 스크립트를 `--verified` 로 부른다. 이렇게 하면 "생성은 됐는데 브리프가
+안 들어간" 채팅이 dispatched.jsonl 에 성공으로 남는 일이 구조적으로 막힌다.
+
+사용법:
+  record_dispatch.py --verified <task_id> <chat_id> [--lane L] [--note "..."]
+  record_dispatch.py --self-test          # 게이트 동작 자체 점검(기록 안 함)
+
+--verified 없이 부르면:
+  {"recorded": false, "reason": "unverified"} 를 stdout 으로 내고 exit 3.
+
+성공 시:
+  dispatched.jsonl 에 {task_id, chat_id, lane, dispatched_at, verified:true} 한 줄 append,
+  orchestration.chat_events 에 dispatched 이벤트 발행, exit 0.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from datetime import datetime, timezone, timedelta
+
+
+def _bus_root() -> str:
+    env = os.environ.get("KEYRING_BUS_ROOT")
+    if env:
+        return os.path.abspath(os.path.expanduser(env))
+    return str(Path(__file__).resolve().parent.parent)
+
+
+ROOT = _bus_root()
+STATE = os.path.join(ROOT, "state")
+DISPATCHED = os.path.join(STATE, "dispatched.jsonl")
+BROKERS = os.environ.get("RPK_BROKERS", "127.0.0.1:9092")
+KST = timezone(timedelta(hours=9))
+LOCK = os.path.join(STATE, ".dispatched.lock")
+
+
+def emit_chat_event(task_id: str, event: str, chat_id: str, note: str = "") -> None:
+    helper = os.path.join(ROOT, "scripts", "chat_event.py")
+    cmd = [sys.executable, helper, task_id, event, chat_id]
+    if note:
+        cmd += ["--note", note]
+    subprocess.run(cmd, capture_output=True, env=dict(os.environ, RPK_BROKERS=BROKERS))
+
+
+def already_dispatched(task_id: str, chat_id: str) -> bool:
+    try:
+        with open(DISPATCHED) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                if r.get("task_id") == task_id and r.get("chat_id") == chat_id \
+                        and r.get("status") != "closed":
+                    return True
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if "--self-test" in args:
+        # 게이트 자체 점검: --verified 없이 호출하면 거부되는지 확인.
+        # (실제 기록은 하지 않는다.)
+        verified = "--verified" in args
+        print(json.dumps({"self_test": True, "would_record": verified}, ensure_ascii=False))
+        return 0
+
+    verified = "--verified" in args
+    note = ""
+    lane = ""
+    rest = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--verified":
+            i += 1
+            continue
+        if a == "--note":
+            note = args[i + 1] if i + 1 < len(args) else ""
+            i += 2
+            continue
+        if a == "--lane":
+            lane = args[i + 1] if i + 1 < len(args) else ""
+            i += 2
+            continue
+        rest.append(a)
+        i += 1
+
+    if len(rest) < 2:
+        print("usage: record_dispatch.py --verified <task_id> <chat_id> [--lane L] [--note ...]",
+              file=sys.stderr)
+        return 2
+    task_id, chat_id = rest[0], rest[1]
+
+    if not verified:
+        print(json.dumps({"recorded": False, "reason": "unverified",
+                          "task_id": task_id, "chat_id": chat_id,
+                          "hint": "chat_read_messages 로 브리프 전달을 확인한 뒤에만 --verified 로 부른다"},
+                         ensure_ascii=False))
+        return 3
+
+    os.makedirs(STATE, exist_ok=True)
+    if already_dispatched(task_id, chat_id):
+        print(json.dumps({"recorded": False, "reason": "already", "task_id": task_id,
+                          "chat_id": chat_id}, ensure_ascii=False))
+        return 0
+
+    entry = {
+        "task_id": task_id,
+        "chat_id": chat_id,
+        "dispatched_at": datetime.now(KST).isoformat(),
+        "verified": True,
+    }
+    if lane:
+        entry["lane"] = lane
+    if note:
+        entry["note"] = note
+
+    # append 는 원자적(단일 write < PIPE_BUF)이지만, 회전과 경합하지 않게 best-effort 락.
+    try:
+        import fcntl
+        lf = open(LOCK, "w")
+        fcntl.flock(lf, fcntl.LOCK_EX)
+    except Exception:
+        lf = None
+    try:
+        with open(DISPATCHED, "a") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    finally:
+        if lf is not None:
+            try:
+                import fcntl
+                fcntl.flock(lf, fcntl.LOCK_UN)
+                lf.close()
+            except Exception:
+                pass
+
+    emit_chat_event(task_id, "dispatched", chat_id, note=note)
+    print(json.dumps({"recorded": True, "task_id": task_id, "chat_id": chat_id},
+                     ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

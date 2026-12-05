@@ -36,6 +36,17 @@
       "state_paths": ["KEYRING_HOOK_STATE"]
     },
     {
+      "name": "empty-session-watch",
+      "role": "recovery",
+      "event": "poll",
+      "description": "Reconstructs each side chat's life from orchestration.chat_events and wakes the console when a chat was created but its brief never arrived (created without dispatched within the grace window), so an empty shell chat does not linger.",
+      "impl": "impl.sh",
+      "poll_interval_secs": 90,
+      "timeout": 600,
+      "delivery": "console side chat",
+      "state_paths": ["KEYRING_HOOK_STATE"]
+    },
+    {
       "name": "missing-question-watch",
       "role": "audit",
       "event": "poll",

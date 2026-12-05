@@ -64,17 +64,30 @@ confirm button that deletes the message.
 - **Dies with the machine**: the Redpanda and bridge processes.
 - **Recover**: `scripts/start-all.sh`. Hooks resume from their offset pointers.
 
-Offset pointers (per-partition high watermarks under `KEYRING_HOOK_STATE`) let
-each poll loop resume without re-reading old records and without skipping a
-record that landed later on another partition.
+Offset pointers (per-partition offsets under `KEYRING_HOOK_STATE`) let each poll
+loop resume without re-reading old records. The dispatch hook separates the read
+position from the **processed** position: `orchestrator_dispatch.processed.json`
+advances only to the contiguous point where a `task_id` is actually recorded in
+`state/dispatched.jsonl` (or the record is a test prefix). A wake that never
+became a recorded dispatch is re-read and re-woken on the next poll, so no
+queued task is silently lost.
 
 ## Guards
 
 - **Idempotent dispatch**: each dispatch event carries
   `idempotency_key = triage:<partition>:<offset>`; the dispatch hook skips any
   `task_id` already recorded in `state/dispatched.jsonl`.
+- **Dispatch record gate**: `record_dispatch.py` refuses to record a dispatch
+  without `--verified`. The console checks the brief landed (`chat_read_messages`)
+  before calling `router.sh record-dispatch`, so a chat shell with no brief is
+  never recorded as a success.
+- **Empty-session detection**: `empty_session_scan.py` + `empty-session-watch`
+  flag a chat with a `created` event but no `dispatched` event within the grace
+  window (default 180s). The console confirms, deletes it, and emits
+  `chat-abandoned`.
 - **No duplicate result wake-ups**: the results hook skips `task_id`s already
-  closed in `state/dispatched.jsonl`.
+  closed in `state/dispatched.jsonl`. A follow-up result (`req-A-fix`) is matched
+  to its parent request by longest prefix.
 - **Missing-question audit**: `audit_missing_questions.py` flags results that
   ask for a decision but never posted a decision request. It detects only; it
   does not post a question by itself.

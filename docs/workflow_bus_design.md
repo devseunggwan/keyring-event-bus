@@ -145,13 +145,31 @@ The part where a person used to dig through a queue file from memory is gone.
 
 ## 7. Failure recovery
 
-- **Offset pointers**: `$KEYRING_HOOK_STATE/*.parts.json` (per-partition high
-  watermarks). These live in the home dir and survive a VM replacement.
+- **Offset pointers**: read position and *processed* position are separate.
+  `dispatched.jsonl` is the source of truth for "this was handed out"; the
+  processed pointer (`$KEYRING_HOOK_STATE/orchestrator_dispatch.processed.json`)
+  advances only to the **contiguous point** where a `task_id` is actually
+  recorded there (or the record is a test prefix). These live in the home dir and
+  survive a VM replacement.
 - **Restart**: `scripts/start-all.sh` (Redpanda + bridge). Hooks resume from the
   runtime.
-- **No loss on crash**: a pointer advances only **after** `wake` has fired. If
-  the process dies mid-poll, the next poll re-reads the same range (at-least-once,
-  zero loss). Duplicates are absorbed by idempotency_key and `dispatched.jsonl`.
+- **No loss on a lost wake (fixed 2026-12-05)**: the previous dispatch hook
+  advanced the pointer to the high watermark *before* firing `wake`. If the
+  console did not finish dispatching (chat_create + brief + record-dispatch)
+  before any interruption, that event was never re-announced — the wake was
+  treated as the completion. Now the pointer only advances after a dispatch is
+  actually recorded, so an un-dispatched event is re-read and re-woken on the
+  next poll (at-least-once, zero loss). Duplicates are absorbed by
+  `dispatched.jsonl`. Re-alert is throttled: 120s while waiting, 900s after a
+  `dispatch_failures` flag past the 300s grace.
+- **Empty-session detection (fixed 2026-12-05)**: `chat_create` and
+  `chat_send_message` are two steps, so a failure between them can leave a chat
+  shell with no brief. `orchestration.chat_events` now carries `created` /
+  `dispatched` / `closed` / `abandoned`; `scripts/empty_session_scan.py` +
+  `empty-session-watch` (90s) flag a `created` with no `dispatched` within the
+  grace window. `scripts/record_dispatch.py` refuses to record a dispatch
+  without `--verified` (brief delivery checked), so a shell chat is never
+  recorded as a success.
 - **Broker down**: on a failed describe, `silent` and leave the pointer. When the
   broker returns, reading continues.
 - **Backfill**: when introducing a topic, tasks that existed only in the old
@@ -163,12 +181,25 @@ The part where a person used to dig through a queue file from memory is gone.
 - Result notifications are replied into the request thread with a confirm button.
 - Offset-pointer reading applies to dispatch and results the same way it does to
   triage and decisions.
+- A follow-up result whose `task_id` is a parent request plus a suffix
+  (`req-A-fix`) is matched to the parent by longest prefix and collected into the
+  parent's result thread.
 
 ## 9. Files changed
 
 | File | Change |
 |---|---|
-| `scripts/router.sh` | add `publish-dispatch`, `publish-chat-event`; key every produce by task_id |
-| `scripts/dispatcher.py` | publish `state:queued` to the dispatch topic (queue file kept as compat cache) |
-| `hooks/routing/dispatch-watch` | queue-line count → dispatch-topic offset pointer |
+| `scripts/router.sh` | add `publish-dispatch`, `publish-chat-event`; add `chat-created/-dispatched/-closed/-abandoned`, `record-dispatch`; key every produce by task_id |
+| `scripts/dispatcher.py` | publish `state:queued` to the dispatch topic (queue file kept as compat cache); triage offset pointer + test-prefix skip; rotate queue files |
+| `scripts/triage.sh` | tasks offset pointer + test-prefix skip |
+| `scripts/consume_new.py` | new. offset-pointer reader that never advances state itself |
+| `scripts/dispatch_watch.py` | new. dispatch verdict engine with read/processed pointer separation and re-alert throttle |
+| `scripts/chat_event.py` | new. emit chat lifecycle events |
+| `scripts/record_dispatch.py` | new. dispatch record gate (`--verified` required) |
+| `scripts/empty_session_scan.py` | new. created-without-dispatched detector |
+| `scripts/maintenance.sh` | new. log rotation, stale pid, old backup cleanup (daily guard in pipeline) |
+| `scripts/console_snapshot.sh` | handoff note now carries atomic-dispatch rule + empty-session list |
+| `scripts/discord_bridge.py` | follow-up result suffix matching + `result_msgs` TTL prune |
+| `hooks/routing/dispatch-watch` | queue-line count → dispatch-topic offset pointer (delegates to `dispatch_watch.py`) |
 | `hooks/recovery/results-watch` | new. result-topic collection wake |
+| `hooks/recovery/empty-session-watch` | new. empty-session detection wake |
