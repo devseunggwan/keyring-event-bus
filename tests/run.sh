@@ -29,7 +29,24 @@ spec.loader.exec_module(mod)
 assert mod.ROOT == root, mod.ROOT
 assert mod.QUEUE.endswith("state/dispatch.queue.jsonl"), mod.QUEUE
 print("root:", mod.ROOT)
+
+# dispatch_watch.py resolves to the same checkout and reads the processed pointer
+# from KEYRING_HOOK_STATE (not the checkout).
+spec = importlib.util.spec_from_file_location(
+    "dispatch_watch", os.path.join(root, "scripts", "dispatch_watch.py"))
+dw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(dw)
+assert dw.ROOT == root, dw.ROOT
+assert dw.CONSUME_NEW.endswith("scripts/consume_new.py"), dw.CONSUME_NEW
+print("dispatch_watch root:", dw.ROOT)
 PY
+
+echo "== dispatch_watch e2e (skipped if broker down)"
+if timeout 5 rpk cluster health 2>/dev/null | grep -q "Healthy:.*true"; then
+  bash tests/dispatch_watch_e2e.sh || fail=1
+else
+  echo "broker down — skipping e2e"
+fi
 
 if [[ "$fail" -ne 0 ]]; then
   echo "FAILED"
