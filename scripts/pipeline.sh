@@ -24,10 +24,16 @@ if [[ $((NOW - LAST)) -ge 600 ]]; then
 fi
 
 # 유지보수(로그 로테이션·stale pid·오래된 backup): 하루 1회만.
+# 완료 시각은 maintenance 가 **성공했을 때만** 기록한다(#14). 실패하면 시각을 남기지 않아
+# 다음 폴에서 다시 시도되고, 실패 상태가 조용히 24시간 묻히지 않는다.
 MSTAMP="$ROOT/state/maintenance_last_run"
 MLAST=$(cat "$MSTAMP" 2>/dev/null || echo 0)
 if [[ $((NOW - MLAST)) -ge 86400 ]]; then
-  echo "$NOW" > "$MSTAMP"
-  MOUT="$("$ROOT/scripts/maintenance.sh" 2>&1 || true)"
-  echo "$MOUT"
+  if MOUT="$("$ROOT/scripts/maintenance.sh" 2>&1)"; then
+    echo "$NOW" > "$MSTAMP"
+    echo "$MOUT"
+  else
+    echo "maintenance: FAILED (will retry next poll)"
+    echo "$MOUT"
+  fi
 fi
