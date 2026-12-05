@@ -89,6 +89,60 @@ scripts/deploy.sh --ref <이전_정상_sha_or_tag>
 5. **유닛이 사라짐(VM 교체)** — `start-all.sh` 가 `systemd-run` 으로 다시 세운다.
    이 VM 은 온디멘드라 `~/` 만 영속이다(`/opt`·`/usr/local/bin`·systemd 유닛·`/tmp` 는 소멸).
 
+## VM 교체 후 복구 (온디멘드 전제)
+
+**이 VM 은 영속 인스턴스가 아니다.** `~/`(홈)만 영속이고 나머지 —
+`/opt`, `/usr/local/bin`, systemd 유닛(`/run/systemd/transient/*`), `/tmp` — 는
+교체마다 **소멸**한다. 운영 설계는 이 전제 위에 선다: 홈에 정본을 두고, 시스템 경로는
+**매번 홈에서 재구성**한다.
+
+### 홈 vs 시스템 경로 (무엇이 남고 무엇이 사라지나)
+
+| 위치 | 영속? | 무엇 | 복구 방법 |
+|---|---|---|---|
+| `~/workspace/orchestrator/` (코드·state·logs·vendor·redpanda-data·conf) | ✅ 남음 | 정본 소스, 상태, 레드판다 데이터, 벤더 바이너리 | 그대로 |
+| `~/workspace/orchestrator/vendor/redpanda-root/` | ✅ 남음 | 레드판다·rpk 바이너리 트리 | 심링크만 다시 걸면 됨 |
+| `~/.config/keyring/*.env` | ✅ 남음 | 봇 토큰·프록시(600) | 그대로 |
+| `~/hooks/` (definitions·runtime·state) | ✅ 남음 | 훅 정의·폴 스케줄·상태 | 런타임이 재개 |
+| `/opt/redpanda` | ❌ 소멸 | 홈 트리로의 **심링크** | `ensure-redpanda.sh` 가 재생성 |
+| `/usr/local/bin/rpk` | ❌ 소멸 | `/opt/redpanda/bin/rpk` 로의 **심링크** | `ensure-redpanda.sh` 가 재생성 |
+| `praxis-redpanda` / `praxis-discord-bridge` 유닛 | ❌ 소멸 | `systemd-run` 과도 유닛 | `start-redpanda.sh` / `start-bridge.sh` 가 재생성 |
+| `/tmp` 스크래치 | ❌ 소멸 | 배포 중 임시 추출물 | 신경 안 씀 |
+
+핵심: **시스템 경로는 전부 홈을 가리키는 심링크이거나 과도 유닛**이라, 소멸해도
+`start-all.sh` 하나로 홈에서 다시 세워진다. 레드판다 **데이터**(`redpanda-data/`)는
+홈에 있어 교체 후에도 유지된다(토픽·오프셋 보존).
+
+### 신규 프로비저닝 체크리스트 (VM 교체 직후)
+
+```bash
+# 1) 홈 트리 확인 (코드·vendor 가 그대로인지)
+ls ~/workspace/orchestrator/scripts/start-all.sh ~/workspace/orchestrator/vendor/redpanda-root/opt/redpanda/bin/rpk
+
+# 2) 홈에서 전부 재구성: 바이너리 심링크(/opt, /usr/local/bin) + 두 systemd 유닛 + 브리지
+bash ~/workspace/orchestrator/scripts/start-all.sh
+
+# 3) 헬스체크
+rpk cluster health | grep "Healthy:.*true"          # 브로커
+systemctl is-active praxis-redpanda praxis-discord-bridge   # 유닛 둘 다 active
+cat /proc/$(cat ~/workspace/orchestrator/state/redpanda.pid)/cgroup | grep system.slice  # 임시 cgroup 아님
+ls -l /opt/redpanda /usr/local/bin/rpk              # 심링크 재생성 확인
+```
+
+`start-all.sh` 는 멱등이다: 이미 살아 있으면 건너뛴다. 그래서 교체 직후든 아니든
+안전하게 돌릴 수 있고, 자동복구 크론이 10분마다 이 스크립트를 부른다.
+
+### 자동복구 크론 (실측, 2026-12-06)
+
+`orchestrator-autorecover`(`interval@10m`, `goal:redpanda-discord`)가 10분마다
+`start-all.sh` 를 실행해 유닛이 사라졌으면 다시 세운다. **새벽 내내 정상 동작했다**:
+07:06·07:16·07:26·07:36·07:46 회차 모두 둘 다 내려가 있어 재기동했고 전부 succeeded.
+
+**한계(구조적)**: VM 교체 간격이 8~10분이라 복구 주기(10분)와 거의 같다 → 교체 직후
+**최대 10분 공백**이 생긴다. 그 사이 두 프로세스가 함께 내려가 있다. 승관님이 2026-12-06
+08:08 에 주기를 10분 유지(C)로 정했다. 공백을 줄이려면 주기를 2분으로 올리거나(크론 변경,
+승인 필요) 교체 자체를 줄여야 한다.
+
 ## 자주 겪는 것
 
 - **`apt update` 403** — 이 환경은 프록시로 막혀 .deb 직접 설치만 된다. redpanda 는
