@@ -1,0 +1,257 @@
+#!/usr/bin/env bash
+# deploy.sh — 레포(main)를 로컬 운영 트리로 배포한다.
+#
+# 운영 정본 = 레포 `devseunggwan/keyring-event-bus`. main 머지가 곧 정본이다.
+# 이 스크립트는 그 정본을 로컬 운영 트리(기본 ~/workspace/orchestrator)로 반영하고,
+# 재기동 → 헬스체크 → (실패 시) 롤백까지 한 번에 한다.
+#
+# 상태 파일(state/·logs/·redpanda-data/·vendor/)은 절대 덮어쓰지 않는다.
+# 멱등: 여러 번 돌려도 안전하다(같은 ref 면 파일이 그대로, 재기동은 이미 떠 있으면 건너뜀).
+#
+# 사용:
+#   scripts/deploy.sh                 # origin/main 배포
+#   scripts/deploy.sh --ref <sha|ref> # 특정 커밋/태그 배포
+#   scripts/deploy.sh --check         # 프리플라이트·계획만(쓰기 없음)
+#   scripts/deploy.sh --rollback      # 직전 스냅샷으로 되돌리고 재기동
+#   scripts/deploy.sh --repo <dir> --target <dir>
+set -euo pipefail
+
+REPO="${KEYRING_DEPLOY_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+TARGET="${KEYRING_DEPLOY_TARGET:-$HOME/workspace/orchestrator}"
+REF="origin/main"
+MODE="deploy"           # deploy | check | rollback
+SNAP_ROOT_NAME="state/deploy" # $TARGET/state/deploy (런타임 영역, .gitignore 대상)
+
+# 덮어쓰면 안 되는 런타임 디렉터리/파일(레포에 없거나, 있어도 운영 상태)
+PROTECT=(state logs redpanda-data redpanda-coredump vendor notes .git .env)
+
+log()  { printf '[deploy] %s\n' "$*"; }
+warn() { printf '[deploy][warn] %s\n' "$*" >&2; }
+die()  { printf '[deploy][fail] %s\n' "$*" >&2; exit 1; }
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --ref)       REF="${2:?}"; shift 2 ;;
+    --repo)      REPO="${2:?}"; shift 2 ;;
+    --target)    TARGET="${2:?}"; shift 2 ;;
+    --check)     MODE="check"; shift ;;
+    --rollback)  MODE="rollback"; shift ;;
+    -h|--help)   sed -n '2,20p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    *)           die "알 수 없는 인자: $1" ;;
+  esac
+done
+
+SNAP_DIR="$TARGET/$SNAP_ROOT_NAME"
+CUR_SHA_FILE="$SNAP_DIR/current_sha"
+CUR_SNAP_FILE="$SNAP_DIR/current_snapshot"
+
+# ---------- 프리플라이트 ----------
+preflight() {
+  [[ -d "$REPO/.git" ]] || die "레포가 아님: $REPO"
+  command -v git >/dev/null   || die "git 없음"
+  command -v rsync >/dev/null || die "rsync 없음"
+  command -v python3 >/dev/null || die "python3 없음"
+  command -v jq >/dev/null    || die "jq 없음"
+  [[ -d "$TARGET" ]] || die "운영 트리 없음: $TARGET"
+  log "repo=$REPO"
+  log "target=$TARGET"
+}
+
+# 의존성·경로 확인
+check_deps() {
+  # redpanda 바이너리는 ensure-redpanda.sh 가 홈 트리에서 보장한다(여기선 존재만 안내).
+  if ! command -v rpk >/dev/null 2>&1; then
+    warn "rpk 가 PATH 에 없음 — 배포 중 ensure-redpanda.sh 가 연결한다"
+  fi
+  local tok="$HOME/.config/keyring/discord_bot.env"
+  [[ -f "$tok" ]] || warn "디스코드 토큰 파일 없음($tok) — 브리지 기동이 실패할 수 있다"
+  [[ -x "$TARGET/scripts/ensure-redpanda.sh" || -x "$TARGET/scripts/start-all.sh" ]] \
+    || warn "start 스크립트가 아직 없음(첫 배포면 정상)"
+}
+
+# ---------- 스냅샷 / 롤백 ----------
+take_snapshot() {
+  local ts; ts="$(date +%Y%m%d_%H%M%S)"
+  local dst="$SNAP_DIR/snapshots/$ts"
+  mkdir -p "$dst"
+  # 운영 코드 디렉터리만 복사(state/logs/vendor 는 제외 — 보호 대상이자 대용량)
+  for d in scripts bin conf docs skills hooks; do
+    [[ -e "$TARGET/$d" ]] && rsync -a "$TARGET/$d" "$dst/" 2>/dev/null || true
+  done
+  # 최상위 문서(있으면)
+  for f in README.md VERSION ROUTER.md SESSION_START.md .env.example .gitignore; do
+    [[ -e "$TARGET/$f" ]] && cp -a "$TARGET/$f" "$dst/" 2>/dev/null || true
+  done
+  printf '%s' "$dst" > "$CUR_SNAP_FILE"
+  log "스냅샷 저장: $dst"
+}
+
+restore_snapshot() {
+  local snap="${1:-$(cat "$CUR_SNAP_FILE" 2>/dev/null || true)}"
+  [[ -n "$snap" && -d "$snap" ]] || die "복원할 스냅샷이 없음"
+  log "스냅샷 복원: $snap"
+  # 현재 코드 디렉터리를 지우고 스냅샷으로 되돌린다(bin 심링크는 스냅샷 내용에 따라 재구성)
+  for d in scripts bin conf docs skills hooks; do
+    if [[ -e "$snap/$d" ]]; then
+      rm -rf "$TARGET/$d"
+      rsync -a "$snap/$d" "$TARGET/"
+    fi
+  done
+  for f in README.md VERSION ROUTER.md SESSION_START.md .env.example .gitignore; do
+    [[ -e "$snap/$f" ]] && cp -a "$snap/$f" "$TARGET/" 2>/dev/null || true
+  done
+}
+
+# ---------- 동기화 ----------
+# 레포 ref 의 트리를 임시로 풀어 운영 트리로 반영한다.
+# - git archive 를 써서 작업트리 HEAD 를 움직이지 않는다(다른 채팅이 같은 체크아웃을 써도 안전).
+# - --delete 는 쓰지 않는다: 운영 트리의 비레포 파일(ROUTER.md 등)·런타임 디렉터리를 지우지 않기 위해.
+sync_from_ref() {
+  local sha; sha="$(git -C "$REPO" rev-parse --verify "$REF^{commit}")" || die "ref 해석 실패: $REF"
+  log "배포 대상 커밋: $sha ($(git -C "$REPO" log -1 --format='%s' "$sha"))"
+  local tmp; tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' RETURN
+  git -C "$REPO" archive "$sha" | tar -x -C "$tmp" || die "아카이브 추출 실패"
+
+  # 보호 디렉터리는 tmp 에도 없지만, 만약을 위해 제외 규칙을 명시한다.
+  local excl=()
+  for p in "${PROTECT[@]}"; do excl+=(--exclude "/$p"); done
+  # 런타임 잡파일
+  excl+=(--exclude '__pycache__' --exclude '*.pyc' --exclude '*.pid' --exclude '*.log')
+
+  # 레포가 온전히 소유하는 하위 디렉터리는 --delete 로 stale 파일까지 정리한다(드리프트 방지).
+  # 그 밖의 운영 트리 파일(ROUTER.md·SESSION_START.md·notes/ 등)은 건드리지 않는다.
+  local owned_dirs=(scripts hooks docs conf skills tests)
+  local d
+  for d in "${owned_dirs[@]}"; do
+    if [[ -d "$tmp/$d" ]]; then
+      mkdir -p "$TARGET/$d"
+      rsync -a --delete "${excl[@]}" "$tmp/$d/" "$TARGET/$d/" || die "동기화 실패: $d"
+    fi
+  done
+
+  # 그 밖의 레포 최상위 파일·디렉터리(README, VERSION, LICENSE, .env.example 등)는
+  # 비파괴로 복사한다(--delete 없음). 운영 트리 고유 파일을 지우지 않기 위해.
+  local top_excl=("${excl[@]}")
+  for d in "${owned_dirs[@]}"; do top_excl+=(--exclude "/$d"); done
+  rsync -a "${top_excl[@]}" "$tmp/" "$TARGET/" || die "동기화 실패(최상위)"
+  log "동기화 완료 → $TARGET"
+
+  # bin/scripts 호환: 라이브 훅·systemd 가 bin/ 를 부른다. bin 을 scripts 심링크로 맞춘다.
+  reconcile_bin
+  printf '%s' "$sha" > "$CUR_SHA_FILE"
+}
+
+reconcile_bin() {
+  # 레포는 scripts/ 를 쓴다. 운영 트리의 기존 bin/ 는 라이브 참조 호환용 심링크로 바꾼다.
+  if [[ -e "$TARGET/scripts" ]]; then
+    if [[ -L "$TARGET/bin" ]]; then
+      # 이미 심링크면 대상만 확인
+      [[ "$(readlink "$TARGET/bin")" == "scripts" ]] || ln -sfn scripts "$TARGET/bin"
+    elif [[ -d "$TARGET/bin" ]]; then
+      # 실제 디렉터리(레거시) → 스냅샷에 이미 보관됨. 심링크로 교체.
+      mv "$TARGET/bin" "$SNAP_DIR/legacy-bin.$(date +%s)" 2>/dev/null || rm -rf "$TARGET/bin"
+      ln -sfn scripts "$TARGET/bin"
+      log "bin/ → scripts/ 심링크로 교체(라이브 호환)"
+    fi
+  fi
+}
+
+# ---------- 재기동 + 헬스체크 ----------
+restart_all() {
+  export RPK_BROKERS="127.0.0.1:9092"
+  if [[ -x "$TARGET/scripts/start-all.sh" ]]; then
+    ( cd "$TARGET" && KEYRING_BUS_ROOT="$TARGET" "$TARGET/scripts/start-all.sh" ) \
+      || { warn "start-all.sh 실패"; return 1; }
+  else
+    die "start-all.sh 없음: $TARGET/scripts/start-all.sh"
+  fi
+}
+
+health_check() {
+  local ok=0
+  export RPK_BROKERS="127.0.0.1:9092"
+
+  # 1) 브로커 healthy
+  if timeout 8 rpk cluster health 2>/dev/null | grep -q "Healthy:.*true"; then
+    log "health: broker healthy ✓"
+  else
+    warn "health: broker NOT healthy ✗"; ok=1
+  fi
+
+  # 2) 브리지 alive (systemd 유닛 또는 프로세스)
+  if systemctl is-active --quiet praxis-discord-bridge 2>/dev/null \
+     || pgrep -f "discord_bridge.py" >/dev/null 2>&1; then
+    log "health: discord bridge alive ✓"
+  else
+    warn "health: discord bridge DOWN ✗"; ok=1
+  fi
+
+  # 3) 훅 로드(정의 중 enabled 가 있고, 폴 스케줄이 최근에 갱신됨)
+  local defs="$HOME/hooks/definitions" sched="$HOME/hooks/runtime/poll-schedule"
+  if [[ -d "$defs" ]]; then
+    local enabled; enabled="$(grep -l '"enabled": true' "$defs"/*.json 2>/dev/null | wc -l | tr -d ' ')"
+    local fresh=0
+    if [[ -d "$sched" ]]; then
+      fresh="$(find "$sched" -name '*.json' -mmin -5 2>/dev/null | wc -l | tr -d ' ')"
+    fi
+    if [[ "${enabled:-0}" -gt 0 ]]; then
+      log "health: hooks enabled=${enabled}, recent-polls(5m)=${fresh} ✓"
+      [[ "${fresh:-0}" -eq 0 ]] && warn "health: 5분 내 폴 갱신 없음 — 훅이 멈췄을 수 있음(경고)"
+    else
+      warn "health: enabled 훅 정의를 못 찾음 ✗"; ok=1
+    fi
+  else
+    warn "health: 훅 정의 디렉터리 없음($defs) — 훅은 런타임이 관리(경고)"
+  fi
+
+  return "$ok"
+}
+
+# ---------- 모드별 실행 ----------
+preflight
+check_deps
+
+case "$MODE" in
+  check)
+    log "--check: 프리플라이트 통과. 배포 계획:"
+    git -C "$REPO" fetch -q origin 2>/dev/null || true
+    plan_sha="$(git -C "$REPO" rev-parse --verify "$REF^{commit}" 2>/dev/null || echo '(해석 실패)')"
+    log "  ref=$REF → $plan_sha"
+    log "  target=$TARGET"
+    log "  보호(덮어쓰지 않음): ${PROTECT[*]}"
+    log "  현재 배포 SHA: $(cat "$CUR_SHA_FILE" 2>/dev/null || echo '(없음)')"
+    exit 0
+    ;;
+
+  rollback)
+    log "롤백 시작"
+    restore_snapshot
+    reconcile_bin
+    if restart_all && health_check; then
+      log "롤백 완료 — 이전 스냅샷으로 되돌리고 헬스체크 통과"
+      exit 0
+    else
+      die "롤백 후 헬스체크 실패 — 수동 복구 필요(docs/DEPLOY.md 참고)"
+    fi
+    ;;
+
+  deploy)
+    git -C "$REPO" fetch -q origin 2>/dev/null || warn "git fetch 실패(오프라인?) — 로컬 ref 사용"
+    take_snapshot
+    sync_from_ref
+    if restart_all && health_check; then
+      log "배포 성공 — $(cat "$CUR_SHA_FILE") 기동·헬스체크 통과"
+      exit 0
+    else
+      warn "배포 후 헬스체크 실패 → 자동 롤백"
+      restore_snapshot
+      reconcile_bin
+      if restart_all && health_check; then
+        die "배포 실패, 롤백으로 이전 상태 복구함"
+      else
+        die "배포·롤백 모두 실패 — 수동 복구 필요(docs/DEPLOY.md)"
+      fi
+    fi
+    ;;
+esac
