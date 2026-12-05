@@ -1,23 +1,27 @@
 #!/usr/bin/env bash
-# Triage: orchestration.tasks 의 새 레코드를 판정해 orchestration.triage 에 쓴다.
-# 처리한 (partition,offset) 을 state/triage.seen.json 에 모아 두고, 아직 안 본 것만 처리한다.
+# Triage: orchestration.tasks 의 **새 레코드만** 파티션 오프셋 포인터로 읽어 판정하고
+# orchestration.triage 에 쓴다.
+# - 포인터: state/triage.offsets.json  ({"0":next,"1":next,...})
+# - 매 폴마다 토픽 전체를 재읽기(O(n))하지 않고 새 레코드만 읽는다.
+# - 처리 성공 후에만 포인터를 전진시킨다(중간 실패 시 다음 폴에서 재처리 → 최소 1회 전달).
 set -euo pipefail
 export RPK_BROKERS="${RPK_BROKERS:-127.0.0.1:9092}"
 ROOT="${KEYRING_BUS_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-SEEN="$ROOT/state/triage.seen.json"
-mkdir -p "$ROOT/state"
-[[ -f "$SEEN" ]] || echo '[]' > "$SEEN"
+STATE_DIR="$ROOT/state"
+OFFS="$STATE_DIR/triage.offsets.json"
+mkdir -p "$STATE_DIR"
+[[ -f "$OFFS" ]] || echo '{}' > "$OFFS"
 
-RAW="$("$ROOT/scripts/consume_all.sh" orchestration.tasks 2>/dev/null | jq -c -s '.' 2>/dev/null || echo '[]')"
-[[ "$RAW" == "[]" ]] && { echo "triage: no tasks"; exit 0; }
+RAW="$(python3 "$ROOT/scripts/consume_new.py" orchestration.tasks "$OFFS" --max 200 2>/dev/null || true)"
+[[ -z "$RAW" ]] && { echo "triage: no new tasks"; exit 0; }
 
 n=0
 while IFS= read -r r; do
   [[ -z "$r" ]] && continue
-  key="$(printf '%s' "$r" | jq -r '"\(.partition):\(.offset)"')"
-  if jq -e --arg k "$key" 'index($k)' "$SEEN" >/dev/null 2>&1; then continue; fi
+  part="$(printf '%s' "$r" | jq -r '.partition')"
+  off="$(printf '%s' "$r" | jq -r '.offset')"
 
-  v="$(printf '%s' "$r" | jq -c '.value | fromjson? // {}')"
+  v="$(printf '%s' "$r" | jq -c '.value | (if type=="string" then (fromjson? // {}) else . end)')"
   tid="$(printf '%s' "$v" | jq -r '.task_id // "unknown"')"
   title="$(printf '%s' "$v" | jq -r '.title // ""')"
   goal="$(printf '%s' "$v" | jq -r '.goal // ""')"
@@ -25,6 +29,15 @@ while IFS= read -r r; do
   ctx="$(printf '%s' "$v" | jq -c '.context // {}')"
   lane="$(printf '%s' "$v" | jq -r '.lane // ""')"
   text="$title $goal"
+
+  # E2E/테스트 레코드(e2e- test- audit- verify 등 접두)는 실제 작업이 아니다.
+  # 배분 파이프라인에 흘리지 않고 포인터만 전진시켜 재처리를 막는다(2026-12-05).
+  tid_lc="$(printf '%s' "$tid" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$tid_lc" =~ ^(e2e-|test-|test_|audit-|audit_|verify|smoke|live-|probe) ]]; then
+    jq --arg p "$part" --argjson nxt "$((off + 1))" '.[$p] = $nxt' "$OFFS" > "$OFFS.tmp" && mv "$OFFS.tmp" "$OFFS"
+    echo "triage: skip test task $tid"
+    continue
+  fi
 
   if [[ -z "$lane" || "$lane" == "null" ]]; then
     shopt -s nocasematch
@@ -42,16 +55,17 @@ while IFS= read -r r; do
   fi
 
   jq -cn --arg task_id "$tid" --arg lane "$lane" --arg title "$title" \
-     --argjson partition "$(printf '%s' "$r" | jq '.partition')" \
-     --argjson offset "$(printf '%s' "$r" | jq '.offset')" \
+     --argjson partition "$part" \
+     --argjson offset "$off" \
      --argjson decision_points "$dps" \
      --argjson context "$ctx" \
      '{task_id:$task_id, lane:$lane, title:$title, partition:$partition, offset:$offset, decision_points:$decision_points, context:$context, decided_at:(now|todate)}' \
     | rpk topic produce orchestration.triage -f '%v' >/dev/null
 
-  jq --arg k "$key" '. + [$k]' "$SEEN" > "$SEEN.tmp" && mv "$SEEN.tmp" "$SEEN"
+  # 처리 성공 → 이 레코드의 다음 오프셋으로 포인터 전진
+  jq --arg p "$part" --argjson nxt "$((off + 1))" '.[$p] = $nxt' "$OFFS" > "$OFFS.tmp" && mv "$OFFS.tmp" "$OFFS"
   echo "triage: $tid -> $lane"
   n=$((n+1))
-done < <(printf '%s' "$RAW" | jq -c '.[]')
+done < <(printf '%s\n' "$RAW")
 
 echo "triage: $n new task(s)"
