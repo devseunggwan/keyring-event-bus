@@ -1,25 +1,47 @@
 #!/usr/bin/env bash
 # 오케스트레이터(레드판다) 실행 래퍼.
-# 시스템 유닛이 아니라 이 스크립트를 세션·예약 작업에서 띄운다(VM 교체 후 복구는 예약 작업이 맡는다).
+# 반드시 systemd 의 과도 유닛으로 띄운다. 셸에서 nohup 으로 띄우면 도구 호출용
+# 임시 cgroup(hatch-tool-prepared-*)에 갇혀, 그 도구 호출이 끝나며 cgroup 이
+# 정리될 때 레드판다도 같이 죽는다(2026-12-06 01:2x 에 18분 사이 3회 재기동한 원인).
 set -euo pipefail
 ROOT="${KEYRING_BUS_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 CFG="$ROOT/conf/redpanda.yaml"
 PIDFILE="$ROOT/state/redpanda.pid"
 LOG="$ROOT/logs/redpanda.log"
+UNIT="praxis-redpanda"
 mkdir -p "$ROOT/state" "$ROOT/logs" "$ROOT/redpanda-data" "$ROOT/redpanda-coredump"
 
 export RPK_BROKERS="127.0.0.1:9092"
 
-if [[ -f "$PIDFILE" ]] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
-  echo "already running pid $(cat "$PIDFILE")"
+# pidfile 검사: PID 재사용으로 무관한 프로세스가 같은 번호를 잡으면 kill -0 이
+# 통과해 레드판다가 죽어 있는데도 "이미 실행 중"으로 건너뛰는 일이 있었다
+# (2026-12-06 05:36, pidfile 1758 이 다른 프로세스에 재사용됨).
+if [[ -f "$PIDFILE" ]]; then
+  _pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+  if [[ -n "$_pid" ]] && kill -0 "$_pid" 2>/dev/null \
+     && tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null | grep -q redpanda; then
+    echo "already running pid $_pid"
+    exit 0
+  fi
+  echo "removing stale pidfile $_pid"
+  rm -f "$PIDFILE"
+fi
+
+if systemctl is-active --quiet "$UNIT" 2>/dev/null; then
+  echo "already running systemd unit $UNIT"
   exit 0
 fi
 
-nohup /opt/redpanda/bin/redpanda --redpanda-cfg "$CFG" \
-  --reserve-memory=0M --overprovisioned --unsafe-bypass-fsync=true --lock-memory=false \
-  >> "$LOG" 2>&1 &
-echo $! > "$PIDFILE"
-echo "started pid $(cat "$PIDFILE")"
+systemd-run --unit="$UNIT" --collect --quiet \
+  --property=StandardOutput=append:"$LOG" \
+  --property=StandardError=append:"$LOG" \
+  --property=Restart=no \
+  /opt/redpanda/bin/redpanda --redpanda-cfg "$CFG" \
+  --reserve-memory=0M --overprovisioned --unsafe-bypass-fsync=true --lock-memory=false
+
+# systemd 유닛의 MainPID 를 pidfile 에 남겨 기존 점검 경로와 호환한다.
+systemctl show -p MainPID --value "$UNIT" > "$PIDFILE" 2>/dev/null || true
+echo "started systemd unit $UNIT pid $(cat "$PIDFILE" 2>/dev/null)"
 
 # ready 대기 (최대 60초)
 for i in $(seq 1 60); do

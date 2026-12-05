@@ -61,8 +61,20 @@ if [[ "$NEW" == "[]" || -z "$NEW" ]]; then
 fi
 
 NEW_COUNT="$(printf '%s' "$NEW" | jq 'length')"
-PAYLOAD="$(jq -cn --argjson hw "$HW" --argjson last "$LAST" --argjson results "$NEW" \
-  '{high_watermark:$hw, previous:$last, results:$results}')"
+
+# 결과 발행 확인 후 자동 정리 판정: chat_reaper 가 '지워도 되는 채팅' 목록을 계산한다.
+# 삭제(chat_delete)는 콘솔만 할 수 있으므로, 훅은 판정 목록을 payload 에 실어 콘솔이 바로 실행하게 한다.
+REAP="[]"
+if [[ "$KEYRING_HOOK_DRY_RUN" != "1" ]]; then
+  python3 "$KEYRING_BUS_ROOT/scripts/chat_reaper.py" >/dev/null 2>&1 || true
+  READY_FILE="$KEYRING_BUS_ROOT/state/chat_reap_ready.json"
+  if [[ -f "$READY_FILE" ]]; then
+    REAP="$(jq -c '.ready // []' "$READY_FILE" 2>/dev/null || echo '[]')"
+  fi
+fi
+
+PAYLOAD="$(jq -cn --argjson hw "$HW" --argjson last "$LAST" --argjson results "$NEW" --argjson reap_ready "$REAP" \
+  '{high_watermark:$hw, previous:$last, results:$results, reap_ready:$reap_ready}')"
 
 if [[ "$KEYRING_HOOK_DRY_RUN" != "1" ]]; then
   printf '%s' "$HW" > "$STATE_FILE"

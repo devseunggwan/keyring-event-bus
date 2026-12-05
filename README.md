@@ -37,12 +37,25 @@ Design: [`docs/workflow_bus_design.md`](docs/workflow_bus_design.md).
 ## Setup
 
 1. Install Redpanda, then adjust the paths in `conf/redpanda.yaml` if your
-   `$HOME` differs from the one it was written for.
+   `$HOME` differs from the one it was written for. (Or let
+   `scripts/ensure-redpanda.sh` fetch and wire it from a vendored `.deb`.)
 2. Copy `.env.example` to `~/.config/keyring/discord_bot.env`, fill the bot
    token, guild and user id, and `chmod 600`.
 3. Run `scripts/start-all.sh`.
 4. Register the four hooks from `hooks/manifest.json` in your host runtime with
    delivery pointed at the console chat.
+
+## Deploy
+
+`main` is the source of truth. Deploy it to the operating tree with:
+
+```bash
+scripts/deploy.sh            # sync main → operating tree, restart, health-check, auto-rollback
+scripts/deploy.sh --check    # show what would deploy (no writes)
+scripts/deploy.sh --rollback # restore the last snapshot and restart
+```
+
+See `docs/DEPLOY.md` for rollback and manual recovery.
 
 ## Checks
 
