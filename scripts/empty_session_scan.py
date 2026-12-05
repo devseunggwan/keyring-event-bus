@@ -193,6 +193,12 @@ def _run_locked() -> int:
         empty.append({"task_id": ent.get("task_id"), "chat_id": chat_id,
                       "age_secs": int(age), "reason": "created without dispatched"})
 
+    # 스냅샷을 **먼저** 저장한다(#0). 로그 줄은 자기 후보가 스냅샷에 들어간 뒤에만 남는다.
+    # 순서가 반대면, save 실패 시 훅이 이전 스냅샷으로 새 줄을 걸러 후보를 영영 놓친다.
+    out = {"generated_at": now.isoformat(), "grace_secs": GRACE_SECS,
+           "empty": empty, "counts": counts}
+    save_json(OUT, out)
+
     # 신규 후보만 로그에 남긴다(락 안이라 prev 읽기→append 가 원자적).
     prev = set()
     for line in _iter_lines(OUT_LOG):
@@ -204,10 +210,6 @@ def _run_locked() -> int:
         for e in empty:
             if e["chat_id"] not in prev:
                 f.write(json.dumps({**e, "ts": now.isoformat()}, ensure_ascii=False) + "\n")
-
-    out = {"generated_at": now.isoformat(), "grace_secs": GRACE_SECS,
-           "empty": empty, "counts": counts}
-    save_json(OUT, out)
 
     if empty:
         print(f"EMPTY {len(empty)}")

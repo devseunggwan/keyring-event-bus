@@ -597,11 +597,10 @@ def _reply_result_sync(state: dict) -> None:
             if parent_title:
                 header += f" — {parent_title[:120]}"
         content = f"{header}\n{summary[:1700]}\n\n확인하셨으면 아래 **확인** 버튼을 눌러 이 결과 스레드를 정리하세요.".strip()
-        rid = f"res:{tid}:{part}:{rec.get('offset')}"
-        # Discord custom_id 는 100자 제한. 버튼에는 **실제로 보낸(=잘린) 값**을 쓰고,
-        # 추적(result_msgs)도 같은 값으로 키를 잡는다. 그래야 긴 후속 task_id 라도
-        # 버튼 클릭이 추적 항목을 정확히 찾는다(#6).
-        button_cid = rid[:100]
+        # Discord custom_id 는 100자 제한. 긴 task_id 를 넣으면 잘리면서 partition/offset 이
+        # 사라져 서로 다른 결과가 같은 키로 덮인다(#5). 그래서 **task_id 없이** 결과 토픽의
+        # (partition, offset)만으로 만든 짧고 유일한 키를 버튼과 추적에 함께 쓴다.
+        button_cid = f"res:{part}:{rec.get('offset')}"
         components = [{"type": 1, "components": [
             {"type": 2, "style": 3, "label": "확인", "custom_id": button_cid},
         ]}]

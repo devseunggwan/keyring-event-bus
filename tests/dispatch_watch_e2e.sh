@@ -71,8 +71,13 @@ C_PTR=$(jq -r --arg p "$A_PART" '.[$p] // 0' "$TMP/sA/orchestrator_dispatch.proc
 if [[ "$C_PTR" -ge "$A_NEXT" ]]; then C_ADV=true; else C_ADV=false; fi
 check "C pointer advanced past p$A_PART offset $A_OFF (≥$A_NEXT, got $C_PTR)" "true" "$C_ADV"
 # Pending set should no longer contain req-AAA after it is dispatched.
-C_PEND=$(jq -r '[.[]?.value.task_id]|index("req-AAA")!=null' "$TMP/sA/orchestrator_dispatch.pending.json" 2>/dev/null || echo false)
-check "C pending cleared of req-AAA" "false" "$C_PEND"
+# A missing/malformed pending file or a jq error is a test FAILURE, not a pass (#9).
+if C_PEND_RAW=$(jq -e 'type=="array"' "$TMP/sA/orchestrator_dispatch.pending.json" 2>/dev/null); then
+  C_PEND=$(jq -r '[.[]?.value.task_id]|index("req-AAA")!=null' "$TMP/sA/orchestrator_dispatch.pending.json")
+  check "C pending cleared of req-AAA" "false" "$C_PEND"
+else
+  check "C pending file readable (array)" "true" "false"
+fi
 
 # --- D: not dispatched past grace → 'dispatch failure' flag ---
 mkdir -p "$TMP/sD"; : > "$TMP/dD.jsonl"
@@ -91,12 +96,25 @@ echo "   D reason=$(printf '%s' "$OUT_D" | jq -r .reason)"
 # and surfaced — the read position advances independently of the blocked processed pointer.
 mkdir -p "$TMP/sE"; : > "$TMP/dE.jsonl"
 run "$TMP/sE" "$TMP/dE.jsonl" >/dev/null   # first pass: req-AAA + e2e-x seen, req-AAA pending
-if ! produce '{"task_id":"req-BBB","lane":"ops","title":"later","state":"queued"}' "req-BBB"; then
+if ! produce '{"task_id":"req-BBB","lane":"ops","title":"later","state":"queued"}' "req-AAA"; then
   echo "FAIL | fixture produce req-BBB failed"; exit 1
 fi
 OUT_E=$(run "$TMP/sE" "$TMP/dE.jsonl" DISPATCH_REWAKE_SECS=0)
 E_HASBBB=$(printf '%s' "$OUT_E" | jq -r '[.payload.dispatch_events[]?.value.task_id]|index("req-BBB")!=null')
 check "E later task surfaced while earlier still pending" "true" "$E_HASBBB"
+
+# --- F: an expired pending task is not silently dropped, it lands in the failed queue (#7) ---
+mkdir -p "$TMP/sF"; : > "$TMP/dF.jsonl"
+run "$TMP/sF" "$TMP/dF.jsonl" >/dev/null   # first pass: req-AAA pending
+# Age req-AAA past the pending max-age (default 7 days); force expiry to 0s.
+jq 'map(if .value.task_id=="req-AAA" then .first_seen = (now-1000000) else . end)' \
+  "$TMP/sF/orchestrator_dispatch.pending.json" > "$TMP/pf.json" \
+  && mv "$TMP/pf.json" "$TMP/sF/orchestrator_dispatch.pending.json"
+OUT_F=$(run "$TMP/sF" "$TMP/dF.jsonl" DISPATCH_PENDING_MAX_AGE_SECS=1 DISPATCH_FAILURE_GRACE_SECS=0 DISPATCH_REWAKE_SECS=0)
+F_IN_QUEUE=$(jq -r '[.[]?.task_id]|index("req-AAA")!=null' "$TMP/sF/orchestrator_dispatch.failed.json" 2>/dev/null || echo false)
+F_NOTIF=$(printf '%s' "$OUT_F" | jq -r '[.payload.dispatch_failures[]?.task_id]|index("req-AAA")!=null')
+check "F expired task moved to failed queue" "true" "$F_IN_QUEUE"
+check "F expired task still reported as failure" "true" "$F_NOTIF"
 
 echo "----"
 echo "RESULT: pass=$pass fail=$fail"

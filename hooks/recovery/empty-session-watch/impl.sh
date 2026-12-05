@@ -30,14 +30,22 @@ fi
 # 이력 로그의 새 줄 중, 지금도 유효한 후보(.empty)만 콘솔에 알린다(#1).
 # 로그에 남았어도 그 사이 dispatched/abandoned 되어 empty_sessions.json 의 .empty 에서
 # 빠진 채팅은 해결된 것이므로 깨우지 않는다. seen 커서는 필터된 줄까지 포함해 전진한다.
+#
+# 단, 스냅샷(.empty)을 읽지 못했거나 jq 가 실패하면 **seen 을 전진시키지 않고 종료**한다(#0·#2).
+# 그런 경우 '빈 결과'로 오인해 후보를 건너뛰면 복구할 수 없으므로, 다음 폴에서 다시 시도한다.
 CURRENT="$KEYRING_BUS_ROOT/state/empty_sessions.json"
-NEW="$(tail -n $(( TOTAL - LAST )) "$VIO" \
+if [[ ! -r "$CURRENT" ]]; then
+  silent "snapshot unreadable; not advancing seen"
+fi
+if ! NEW="$(tail -n $(( TOTAL - LAST )) "$VIO" \
   | jq -s -c --slurpfile cur "$CURRENT" '
       ($cur[0].empty // []) as $live
       | map(select(.chat_id as $c | ($live | map(.chat_id) | index($c)) != null))
-    ' 2>/dev/null || echo '[]')"
+    ' 2>/dev/null)"; then
+  silent "filter failed; not advancing seen"
+fi
 
-if [[ "$KEYRING_HOOK_DRY_RUN:-0" != "1" ]]; then
+if [[ "${KEYRING_HOOK_DRY_RUN:-0}" != "1" ]]; then
   printf '%s' "$TOTAL" > "$SEEN"
 fi
 

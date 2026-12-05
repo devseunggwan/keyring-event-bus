@@ -24,9 +24,12 @@ watcher reads both files, so an already-dispatched task is not woken again.
 Re-alert throttle: while a task waits normally it is re-woken at most every
 `DISPATCH_REWAKE_SECS` (120s). After `DISPATCH_FAILURE_GRACE_SECS` (300s) with
 no dispatch it is flagged in `dispatch_failures` and re-woken only every
-`DISPATCH_FAILURE_REWAKE_SECS` (900s). Pending entries are only pruned by age
-(`DISPATCH_PENDING_MAX_AGE_SECS`), never by a size cap, so in-flight retry state
-is not dropped.
+`DISPATCH_FAILURE_REWAKE_SECS` (900s). Pending entries are pruned by age
+(`DISPATCH_PENDING_MAX_AGE_SECS`, 7 days by default), never by a size cap.
+Because the read position has already advanced past an event, an **expired**
+pending entry is not silently dropped: it is moved to a durable failed queue
+(`orchestrator_dispatch.failed.json`) and reported in that poll's
+`dispatch_failures`, so unresolved work stays visible rather than vanishing.
 
 Test prefixes (`e2e-`, `test-`, `audit-`, `verify`, `smoke`, `live-`, `probe`)
 are skipped and never enter the pending set. `req-` is the real request prefix

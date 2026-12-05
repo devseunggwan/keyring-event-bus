@@ -60,6 +60,7 @@ HOOK_STATE_DIR = os.environ.get("KEYRING_HOOK_STATE") or os.environ.get("HATCH_H
 READ = os.path.join(HOOK_STATE_DIR, "orchestrator_dispatch.read.json")
 PENDING = os.path.join(HOOK_STATE_DIR, "orchestrator_dispatch.pending.json")
 PROCESSED = os.path.join(HOOK_STATE_DIR, "orchestrator_dispatch.processed.json")
+FAILED = os.path.join(HOOK_STATE_DIR, "orchestrator_dispatch.failed.json")
 LEGACY = os.path.join(HOOK_STATE_DIR, "orchestrator_dispatch.parts.json")
 
 TOPIC = os.environ.get("DISPATCH_TOPIC", "orchestration.dispatch")
@@ -292,18 +293,44 @@ def main() -> int:
                             "value": e.get("value")})
 
     # 5) 오래된 pending 정리(안전 상한). 진행 중 항목을 크기로 지우지 않는다 —
-    #    PENDING_MAX_AGE_SECS 를 넘긴 것만 정리한다(정상 대기·실패 표시 모두 보존).
+    #    PENDING_MAX_AGE_SECS 를 넘긴 것만 정리한다. 단 **미해결 작업을 조용히 버리지 않는다**:
+    #    READ 가 이미 그 이벤트를 지나쳤으므로 pending 에서 지우면 영영 사라진다. 그래서
+    #    durable 실패 큐(FAILED)로 옮겨 남기고, 그 폴에 실패 알림을 낸다(#7).
+    failed_prev = load_json(FAILED, [])
+    if not isinstance(failed_prev, list):
+        failed_prev = []
+    failed_keys = {f"{f.get('partition')}:{f.get('offset')}" for f in failed_prev if isinstance(f, dict)}
+    expired_now: list[dict] = []
     for key in list(pending):
         first_seen = _epoch(pending[key].get("first_seen"), now)
         if now - first_seen > PENDING_MAX_AGE_SECS:
-            pending.pop(key, None)
+            e = pending.pop(key)
+            tid = (e.get("value") or {}).get("task_id") or ""
+            rec = {"task_id": tid, "partition": e.get("partition"), "offset": e.get("offset"),
+                   "value": e.get("value"), "first_seen": e.get("first_seen_iso"),
+                   "expired_at": now_iso, "wake_count": int(e.get("count", 0))}
+            if key not in failed_keys:
+                failed_prev.append(rec)
+                failed_keys.add(key)
+            expired_now.append(rec)
+            # 만료된 미해결 작업도 이번 폴 알림 대상에 포함(아래에서 억제되지 않게).
+            failures.append({"task_id": tid, "wake_count": int(e.get("count", 0)),
+                             "first_seen": e.get("first_seen_iso"),
+                             "age_secs": int(now - first_seen), "expired": True})
+            pending_now.append({"partition": e.get("partition"), "offset": e.get("offset"),
+                                "value": e.get("value"), "expired": True})
 
     if not dry:
-        save_json(READ, read)
+        # PENDING 을 READ 보다 **먼저** 저장한다(#7/#6). 순서가 반대면, 사이에 죽었을 때
+        # READ 는 새 이벤트를 지나쳤는데 PENDING 은 옛 것이라 그 이벤트가 영영 유실된다.
+        # 반대 순서면 최악이 재생이고, partition:offset 키가 중복 pending 을 막는다.
         save_json(PENDING, list(pending.values()))
+        save_json(READ, read)
         save_json(PROCESSED, processed)
+        if expired_now:
+            save_json(FAILED, failed_prev)
 
-    if not pending:
+    if not pending and not expired_now:
         print(json.dumps({"decision": "silent", "reason": "all already dispatched",
                           "payload": {"high_watermark": hw, "previous": read_previous}},
                          ensure_ascii=False))

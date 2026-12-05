@@ -39,9 +39,11 @@ def _run(cmd, timeout=None):
 
 
 def partition_hw(topic: str) -> dict[str, int]:
-    p = _run(["rpk", "topic", "describe", topic, "--format", "json"])
+    # 락을 쥔 채(empty_session_scan) 호출되므로 describe 도 바운드한다(#8).
+    # timeout 시 빈 결과 → 호출부가 조용히 0 처리하고 락이 풀린다.
+    p = _run(["rpk", "topic", "describe", topic, "--format", "json"], timeout=READ_TIMEOUT_SECS)
     try:
-        data = json.loads(p.stdout.decode() or "[]")
+        data = json.loads(p.stdout.decode("utf-8", errors="replace") or "[]")
         return {str(x["partition"]): int(x["high_watermark"]) for x in data[0]["partitions"]}
     except Exception:
         return {}
@@ -100,7 +102,7 @@ def main() -> int:
         take = min(high - start, mx)
         p = _run(["rpk", "topic", "consume", topic, "-p", part, "-o", str(start),
                   "-n", str(take), "--format", "json"], timeout=READ_TIMEOUT_SECS)
-        for rec in decode_stream(p.stdout.decode() or ""):
+        for rec in decode_stream(p.stdout.decode("utf-8", errors="replace") or ""):
             line = {"partition": int(part), "offset": rec.get("offset"),
                     "value": rec.get("value")}
             sys.stdout.write(json.dumps(line, ensure_ascii=False) + "\n")
