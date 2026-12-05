@@ -42,6 +42,8 @@ print("dispatch_watch root:", dw.ROOT)
 PY
 
 echo "== dispatch_watch e2e (skipped if broker down)"
+# Use the same broker for the health gate and the e2e test (#19).
+export RPK_BROKERS="${RPK_BROKERS:-127.0.0.1:9092}"
 if timeout 5 rpk cluster health 2>/dev/null | grep -q "Healthy:.*true"; then
   bash tests/dispatch_watch_e2e.sh || fail=1
 else
