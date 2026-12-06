@@ -26,7 +26,9 @@ A dispatched record is flagged only when **all** hold:
 6. no `task_id` entry exists in `orchestration.decision_requests` (a decision
    waiting for the user is expected, not a missing result)
 7. more than `MISSING_RESULT_GRACE_SECS` (default 600s) have passed since
-   `dispatched_at`
+   `dispatched_at`, but not more than `MISSING_RESULT_MAX_AGE_SECS` (default
+   24h) — older dispatches are skipped so a first run does not flood the
+   console with stale, never-cleaned records.
 
 ## Detection only
 

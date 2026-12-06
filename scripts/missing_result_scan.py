@@ -74,6 +74,9 @@ DECISIONS_TOPIC = os.environ.get("MISSING_RESULT_DECISIONS_TOPIC", "orchestratio
 BROKERS = os.environ.get("RPK_BROKERS", "127.0.0.1:9092")
 
 GRACE_SECS = int(os.environ.get("MISSING_RESULT_GRACE_SECS", "600"))
+# 너무 오래된 배분 기록(과거 정리 안 된 것)까지 소급해 잡으면 첫 실행에 콘솔이 폭주한다.
+# 이 기간을 넘긴 배분은 판정에서 뺀다(기본 24시간).
+MAX_AGE_SECS = int(os.environ.get("MISSING_RESULT_MAX_AGE_SECS", str(24 * 3600)))
 
 # 검증용 접두. `req-` 는 실제 디스코드 요청의 정식 접두라 여기에 넣지 않는다.
 TEST_PREFIX = ("e2e-", "test-", "test_", "audit-", "audit_", "verify", "smoke", "live-", "probe")
@@ -260,6 +263,8 @@ def main() -> int:
             continue
         age = (now - ts).total_seconds()
         if age < GRACE_SECS:
+            continue
+        if age > MAX_AGE_SECS:
             continue
         missing.append({
             "task_id": tid,

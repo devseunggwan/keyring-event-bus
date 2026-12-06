@@ -42,6 +42,7 @@ cat > "$DISP" <<EOF
 {"task_id":"req-F","chat_id":"chat-f","dispatched_at":"$OLD_TS","verified":true}
 {"task_id":"req-G","chat_id":"chat-g","dispatched_at":"$OLD_TS","verified":false}
 {"task_id":"req-H","chat_id":"chat-h","dispatched_at":"$OLD_TS","verified":true,"status":"closed"}
+{"task_id":"req-I","chat_id":"chat-i","dispatched_at":"2026-12-04T10:00:00+09:00","verified":true}
 EOF
 # A 결과 있음, H 는 closed 이므로 결과 없어도 제외
 printf '%s\n' '{"value":{"task_id":"req-A","summary":"done"}}' > "$RESULTS"
@@ -71,6 +72,7 @@ check "E placeholder → 제외" "no" "$(printf '%s' "$MISSING_IDS" | grep -qx '
 check "F decision 대기 → 제외" "no" "$(printf '%s' "$MISSING_IDS" | grep -qx 'req-F' && echo yes || echo no)"
 check "G verified=false → 제외" "no" "$(printf '%s' "$MISSING_IDS" | grep -qx 'req-G' && echo yes || echo no)"
 check "H closed → 제외" "no" "$(printf '%s' "$MISSING_IDS" | grep -qx 'req-H' && echo yes || echo no)"
+check "I lookback 초과(2일 전) → 제외" "no" "$(printf '%s' "$MISSING_IDS" | grep -qx 'req-I' && echo yes || echo no)"
 
 # 적발 로그 줄 수: 신규 적발은 B 하나뿐
 LOG_LINES=$(grep -c . "$TMP/s1/missing_results.jsonl" 2>/dev/null || echo 0)
