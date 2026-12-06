@@ -56,6 +56,9 @@ else
   echo "broker down — skipping e2e"
 fi
 
+echo "== cron_task e2e (dry-run always; live publish if broker up)"
+bash tests/cron_task_e2e.sh || fail=1
+
 if [[ "$fail" -ne 0 ]]; then
   echo "FAILED"
   exit 1
