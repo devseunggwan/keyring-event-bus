@@ -48,7 +48,8 @@ CHANNEL_NAME = os.environ.get("DISCORD_DECISION_CHANNEL", "q-keyring")
 PROXY = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or None
 KST = timezone(timedelta(hours=9))
 DELETE_AFTER_SECS = 90
-THREAD_CLEANUP_SECS = 300   # 답 반영 후 스레드 정리까지 유예 (5분)
+THREAD_CLEANUP_SECS = 300   # 답 반영(또는 결과 답장) 후 스레드 정리까지 유예 (5분)
+THREAD_RESULT_HOLD_MAX_SECS = 1800   # 답한 뒤 결과 답장을 기다리는 최대 보관(30분). 넘으면 그냥 정리.
 CHANNEL_SWEEP_INTERVAL = 1800   # q-keyring 채널 주기 청소 간격 (30분)
 CHANNEL_KEEP_SECS = 86400       # 봇 메시지 보존 기간 (24시간)
 SWEEP_MAX_DELETE = 50           # 한 번 청소에서 지울 최대 개수 (레이트리밋 방지)
@@ -543,19 +544,47 @@ def _result_thread_for(state: dict, tid: str, req_msg: dict) -> str | None:
     return None
 
 
-def _resolve_request(state: dict, tid: str):
-    """결과의 task_id 를 등록된 요청(task_id -> meta)에 매칭한다.
+def _question_live(meta: dict, now=None) -> bool:
+    """질문 스레드가 지금 결과를 받을 수 있는지.
 
-    후속 작업은 부모 요청의 task_id 에 접미사를 붙여 결과를 발행한다
+    살아있음 = 정리(cleaned) 안 됨 + 스레드 있음 + 정리 예정 시각(cleanup_due)이 아직 안 지남.
+    한 task 에 질문이 여럿일 수 있어서, 결과는 **살아있는** 질문 스레드를 골라야 한다.
+    """
+    if not meta or meta.get("cleaned") or not meta.get("thread_id"):
+        return False
+    due = meta.get("cleanup_due")
+    if now is not None and due is not None and int(due) <= now:
+        return False
+    return True
+
+
+def _resolve_request(state: dict, tid: str, now=None):
+    """결과의 task_id 를 등록된 요청/질문에 매칭한다.
+
+    부모 후보는 두 곳이다:
+      - `requests`: q-keyring 채널에 사용자가 쓴 일반 메시지 요청(task_id=req-<mid>).
+      - `questions`: `publish-request`/`ask` 로 만든 결정 질문(request_id 키 + task_id 필드).
+        결정 질문은 requests 에 등록되지 않으므로, 이걸 안 뒤지면 그 결과 답장이
+        구조적으로 원 스레드에 붙지 않는다(결정 질문 결과 답장 갭).
+
+    후속 작업은 부모 task_id 에 접미사를 붙여 결과를 발행한다
     (예: `req-123-fixabc`, `req-123-retry1`). 그래서:
       1) 정확 일치가 있으면 그것.
-      2) 없으면 `<등록된 task_id>-` 로 시작하는 가장 긴 부모를 고른다
+      2) 없으면 `<등록된 키>-` 로 시작하는 가장 긴 부모를 고른다
          (req-A 와 req-A-fix 가 둘 다 등록돼 있으면 긴 쪽 우선 — 엉뚱한 요청 방지).
-    반환: (matched_tid, is_suffix) 또는 (None, False).
+
+    결정 질문은 한 task 에 여럿일 수 있다(dispatcher 가 `{tid}-dp1`·`{tid}-dp2`·`{tid}-approve`
+    처럼 task_id 는 같고 request_id 는 다른 질문을 만든다). 그래서 질문 후보가 여럿이면
+    **살아있는(live) 질문을 먼저** 고른다: 정리됐거나 cleanup_due 가 지난 질문을 골라
+    결과 답장이 스킵되는 일을 막는다. 삽입 순서에 기대지 않는다.
+    반환: (matched_key, is_suffix, from_questions).
+      - requests 매칭이면 matched_key 는 requests 의 키, from_questions=False.
+      - questions 매칭이면 matched_key 는 questions 의 키(request_id), from_questions=True.
+      - 없으면 (None, False, False).
     """
     reqs = state.get("requests") or {}
     if tid in reqs:
-        return tid, False
+        return tid, False, False
     best = None
     for cand in reqs:
         if not cand:
@@ -563,15 +592,43 @@ def _resolve_request(state: dict, tid: str):
         if tid.startswith(cand + "-") and (best is None or len(cand) > len(best)):
             best = cand
     if best:
-        return best, True
-    return None, False
+        return best, True, False
+    # 결정 질문(questions): request_id 키와 task_id 필드 둘 다 부모 후보.
+    # 후보를 모아 (정확일치 여부, 키 길이, 살아있음, 최신순) 순으로 고른다.
+    qs = state.get("questions") or {}
+    cands = []  # (is_exact, key_len, is_live, created_at, rid)
+    for rid, meta in qs.items():
+        keys = {rid}
+        if meta.get("task_id"):
+            keys.add(str(meta["task_id"]))
+        is_live = _question_live(meta, now)
+        created = int(meta.get("created_at") or 0)
+        for key in keys:
+            if not key:
+                continue
+            if tid == key:
+                cands.append((True, len(key), is_live, created, rid))
+            elif tid.startswith(key + "-"):
+                cands.append((False, len(key), is_live, created, rid))
+    if not cands:
+        return None, False, False
+    # 1) 살아있는 후보만 먼저 — 정확일치 > 긴 키 > 최신.
+    # 2) 살아있는 게 없으면 전체에서 같은 순서로 고른다(호출부가 스킵 로그를 남긴다).
+    live = [c for c in cands if c[2]]
+    pool = live or cands
+    pool.sort(key=lambda c: (c[0], c[1], c[3]), reverse=True)
+    chosen = pool[0]
+    return chosen[4], not chosen[0], True
 
 
 def _reply_result_sync(state: dict) -> None:
-    """orchestration.results 를 따라가며, 요청(req-*) 결과를 '원 요청 메시지의 스레드'에 올린다.
-    - 질문 스레드가 살아있으면 그 스레드에, 아니면 원 요청 메시지에 스레드를 만들어 그 안에 올린다.
-    - 후속 작업(부모 task_id + 접미사) 결과도 부모 요청 스레드로 모은다(_resolve_request).
-    - [확인] 버튼 → 결과 스레드 삭제. 안 누르면 24h 뒤 sweep_parent_channel 이 정리(result_threads 추적).
+    """orchestration.results 를 따라가며, 요청/질문의 결과를 '원 스레드'에 올린다.
+    - 일반 요청(requests): 원 요청 메시지에 결과 스레드를 확보해 그 안에 올린다.
+    - 결정 질문(questions): 그 질문의 스레드(thread_id)에 결과를 답장한다. 결정 질문은
+      requests 에 없어서 예전엔 이 경로가 통째로 스킵됐다(결정 질문 결과 답장 갭).
+    - 후속 작업(부모 task_id + 접미사) 결과도 부모 스레드로 모은다(_resolve_request).
+    - [확인] 버튼 → 결과 메시지/스레드 삭제. 안 누르면 sweep 이 정리.
+    - 질문 스레드가 이미 정리 예정(cleanup_due 경과)/정리됨이면 답장을 시도하지 않고 로그만 남긴다(404 회피).
     """
     offs = state.setdefault("result_offsets", {})
     reqs = state.setdefault("requests", {})
@@ -582,23 +639,46 @@ def _reply_result_sync(state: dict) -> None:
         res = rec.get("parsed") or {}
         tid = res.get("task_id") or ""
         key = f"{part}:{rec.get('offset')}"
-        matched_tid, is_suffix = _resolve_request(state, tid)
+        now = int(time.time())
+        matched_key, is_suffix, from_questions = _resolve_request(state, tid, now)
         is_request_like = tid.startswith("req-") or tid.startswith("test-") or tid.startswith("e2e-")
-        if not is_request_like or not matched_tid or key in replied:
+        # 질문(questions) 매칭은 접두사와 무관하게 살린다. publish-request 는 접두사 없는
+        # request_id/task_id 도 받으므로, 접두사 검사로만 거르면 그런 결정 질문의 결과가
+        # 조용히 유실된다(오프셋만 전진). 일반 요청은 기존대로 접두사를 요구한다.
+        if not (is_request_like or from_questions) or not matched_key or key in replied:
             offs[part] = nxt
             save_state(state)
             continue
-        meta = reqs[matched_tid]
+        # 부모 메타: 결정 질문이면 questions[request_id], 일반 요청이면 requests[task_id].
+        if from_questions:
+            q_meta = (state.get("questions") or {}).get(matched_key)
+            meta = q_meta or {}
+        else:
+            meta = reqs[matched_key]
+            # 이 요청의 task_id 로 등록된 질문 스레드가 있으면 그 스레드로 결과를 보낸다.
+            # 한 task 에 질문이 여럿일 수 있으므로, 정리된 것/cleanup_due 지난 것을 건너뛰고
+            # **살아있는** 질문 스레드를 고른다(삽입 순서에 기대지 않음).
+            q_meta = None
+            best_created = -1
+            for q in (state.get("questions") or {}).values():
+                if q.get("task_id") not in (tid, matched_key):
+                    continue
+                if not _question_live(q, now):
+                    continue
+                created = int(q.get("created_at") or 0)
+                if created >= best_created:
+                    best_created = created
+                    q_meta = q
         summary = (res.get("summary") or res.get("status") or "").strip()
         status = res.get("status") or ""
         icon = "✅" if status == "done" else ("⚠️" if status else "")
         header = f"{icon} **요청 처리 결과** ({tid})"
         if is_suffix:
             parent_title = (meta.get("title") or "").strip()
-            header += f"\n↳ 후속 결과 · 부모 요청: {matched_tid}"
+            header += f"\n↳ 후속 결과 · 부모 요청: {matched_key}"
             if parent_title:
                 header += f" — {parent_title[:120]}"
-        content = f"{header}\n{summary[:1700]}\n\n확인하셨으면 아래 **확인** 버튼을 눌러 이 결과 스레드를 정리하세요.".strip()
+        content = f"{header}\n{summary[:1700]}\n\n확인하셨으면 아래 **확인** 버튼을 눌러 이 결과 메시지를 정리하세요.".strip()
         # Discord custom_id 는 100자 제한. 긴 task_id 를 넣으면 잘리면서 partition/offset 이
         # 사라져 서로 다른 결과가 같은 키로 덮인다(#5). 그래서 **task_id 없이** 결과 토픽의
         # (partition, offset)만으로 만든 짧고 유일한 키를 버튼과 추적에 함께 쓴다.
@@ -606,23 +686,52 @@ def _reply_result_sync(state: dict) -> None:
         components = [{"type": 1, "components": [
             {"type": 2, "style": 3, "label": "확인", "custom_id": button_cid},
         ]}]
-        # 대상 스레드 결정: (1) 살아있는 질문 스레드 → (2) 원 요청 메시지에 결과 스레드 생성/재사용
+
+        # 대상 스레드 결정.
+        # (1) 살아있는 질문 스레드 → 그 스레드에 답장(결정 질문 결과의 정상 경로).
+        # (2) 일반 요청 → 원 요청 메시지에 결과 스레드 생성/재사용.
         target_ch = None
         is_result_thread = False
-        for q in (state.get("questions") or {}).values():
-            if q.get("task_id") in (tid, matched_tid) and q.get("thread_id") and not q.get("cleaned"):
-                target_ch = q["thread_id"]
-                break
-        if not target_ch:
-            # 결과 스레드는 부모 요청(task_id) 기준으로 확보 → 후속 결과도 같은 요청 스레드에 모인다
-            target_ch = _result_thread_for(state, matched_tid, meta)
+        thread_q_meta = None  # 결과를 답장하는 대상이 '질문 스레드'일 때 그 메타
+        if q_meta and q_meta.get("thread_id") and not q_meta.get("cleaned"):
+            due = q_meta.get("cleanup_due")
+            if due is not None and int(due) <= now:
+                # 정리 예정 시각이 지났다 → 곧 삭제된다. 404 를 피하려 답장하지 않고 로그만.
+                print(f"skip result reply {tid}: question thread {q_meta['thread_id']} "
+                      f"cleanup_due passed ({due} <= {now})", flush=True)
+                replied.append(key)
+                state["replied_results"] = replied[-500:]
+                offs[part] = nxt
+                save_state(state)
+                continue
+            target_ch = q_meta["thread_id"]
+            thread_q_meta = q_meta
+        elif from_questions:
+            # 결정 질문인데 스레드가 없다(정리됨/옛 기록) → 답장할 곳이 없다. 로그만.
+            print(f"skip result reply {tid}: question {matched_key} has no live thread "
+                  f"(cleaned={bool(q_meta and q_meta.get('cleaned'))})", flush=True)
+            replied.append(key)
+            state["replied_results"] = replied[-500:]
+            offs[part] = nxt
+            save_state(state)
+            continue
+        if not target_ch and not from_questions:
+            target_ch = _result_thread_for(state, matched_key, meta)
             is_result_thread = bool(target_ch)
         payload = {"content": content[:1900], "components": components,
                    "allowed_mentions": {"parse": []}}
         if not target_ch:
             # 스레드 생성 불가(원 메시지 없음 등) → 원 요청 메시지 답장으로 폴백
-            target_ch = meta["channel_id"]
-            payload["message_reference"] = {"message_id": meta["message_id"], "fail_if_not_exists": False}
+            target_ch = meta.get("channel_id")
+            if meta.get("message_id"):
+                payload["message_reference"] = {"message_id": meta["message_id"], "fail_if_not_exists": False}
+            if not target_ch:
+                print(f"skip result reply {tid}: no target channel for {matched_key}", flush=True)
+                replied.append(key)
+                state["replied_results"] = replied[-500:]
+                offs[part] = nxt
+                save_state(state)
+                continue
         code, msg = api("POST", f"/channels/{target_ch}/messages", payload)
         print(f"replied result {tid} -> {code} (thread {target_ch})", flush=True)
         if code in (200, 201):
@@ -632,8 +741,17 @@ def _reply_result_sync(state: dict) -> None:
                 rm = {"channel_id": target_ch, "message_id": msg["id"], "created_at": int(time.time())}
                 if is_result_thread:
                     rm["thread_id"] = target_ch
-                # 버튼 custom_id(잘린 값)로 키를 잡는다 → 클릭 핸들러가 정확히 찾는다(#6).
+                # 버튼 custom_id 로 키를 잡는다 → 클릭 핸들러가 정확히 찾는다(#5/#6).
                 state.setdefault("result_msgs", {})[button_cid] = rm
+            # 질문 스레드에 결과를 답장했으면, 그제야 스레드 정리 시각을 잡는다(결과 답장 후 정리).
+            # 단 **답한 질문에만**. 미답변 질문에 cleanup_due 를 잡으면 cleanup_threads 가
+            # 답변 전엔 스킵하다가, 5분 뒤 도착한 후속 결과가 마감 경과로 버려지고 스레드는
+            # 답변 때까지 안 지워지는 상태가 된다. 미답변이면 손대지 않고, 답변 시 mark_answered
+            # 가 result_pending/hold_until 을 세우게 둔다.
+            if thread_q_meta is not None and thread_q_meta.get("answered"):
+                thread_q_meta["cleanup_due"] = int(time.time()) + THREAD_CLEANUP_SECS
+                thread_q_meta["result_pending"] = False
+                thread_q_meta.pop("hold_until", None)
         offs[part] = nxt
         save_state(state)
 
@@ -690,9 +808,20 @@ def mark_answered(rid: str, decision: str, note: str, state: dict) -> None:
     meta = state["questions"].get(rid)
     if not meta or meta.get("answered"):
         return
-    meta["answered"] = True
     meta["decision"] = decision
-    meta["cleanup_due"] = int(time.time()) + THREAD_CLEANUP_SECS
+    # 스레드 수명: 결과 답장을 받을 때까지 보관한다.
+    # 답 직후 바로 cleanup_due 를 잡으면, 결과가 5분보다 늦게 도착할 때 스레드가 이미 지워져
+    # 결과 답장이 유실된다. 그래서 답 시점엔 result_pending 만 세우고, cleanup_due 는
+    # 결과 답장이 스레드에 붙는 순간(_reply_result_sync)에 잡는다.
+    # 결과가 끝내 안 오는 경우를 대비해 hold_until(최대 보관)을 둔다 → 넘으면 그냥 정리.
+    meta["result_pending"] = True
+    meta["hold_until"] = int(time.time()) + THREAD_RESULT_HOLD_MAX_SECS
+    meta.pop("cleanup_due", None)
+    # answered 는 **마지막에** 세운다. cleanup_threads 는 워커 스레드에서 돌아 mark_answered 와
+    # 동시에 실행될 수 있다. answered 를 먼저 세우면, hold 필드가 아직 안 보이는 사이 cleanup 이
+    # 답변으로 읽고 스레드를 지울 수 있다(그 뒤 hold 는 이미 나간 DELETE 를 못 막는다).
+    # hold 필드를 먼저 다 채운 뒤 answered 를 세우면 cleanup 이 답변을 볼 때 hold 가 이미 보인다.
+    meta["answered"] = True
     save_state(state)
     produce(ANS_TOPIC, {
         "task_id": meta.get("task_id"),
@@ -706,11 +835,11 @@ def mark_answered(rid: str, decision: str, note: str, state: dict) -> None:
     })
     api("PATCH", f"/channels/{meta['channel_id']}/messages/{meta['message_id']}",
         {"content": answered_content(meta, decision), "components": []})
-    # 스레드는 아직 지우지 않고 5분 유예 동안 보관(archive). 폴링이 cleanup_due 지나면 삭제한다.
+    # 스레드는 결과 답장을 받을 때까지 보관(archive). 폴링이 cleanup_due/hold_until 지나면 삭제한다.
     tid = meta.get("thread_id")
     if tid:
         api("PATCH", f"/channels/{tid}", {"archived": True})
-    print(f"answered {rid}: {decision} (cleanup in {THREAD_CLEANUP_SECS}s)", flush=True)
+    print(f"answered {rid}: {decision} (결과 답장 대기, 최대 {THREAD_RESULT_HOLD_MAX_SECS}s 보관)", flush=True)
 
 
 def delete_thread_and_anchor(state: dict, tid: str, parent_id: str | None = None) -> int:
@@ -732,22 +861,37 @@ def delete_thread_and_anchor(state: dict, tid: str, parent_id: str | None = None
 
 
 def cleanup_threads(state: dict) -> None:
-    """cleanup_due 가 지난 스레드를 정리한다. 상태 파일 기반이라 재시작에도 이어진다."""
+    """답한 질문 스레드를 정리한다. 상태 파일 기반이라 재시작에도 이어진다.
+
+    정리 시점:
+      - result_pending 이면 결과 답장을 기다린다. hold_until 이 지나기 전에는 지우지 않는다
+        (결과가 늦게 와도 스레드에 답장이 붙을 수 있게). hold_until 이 지나면 그냥 정리.
+      - 결과 답장이 붙으면 _reply_result_sync 가 cleanup_due 를 잡고 result_pending 을 내린다.
+        cleanup_due 가 지나면 정리한다.
+    """
     now = int(time.time())
     qs = state.get("questions") or {}
     changed = False
     for rid, meta in list(qs.items()):
         if not meta.get("answered") or meta.get("cleaned"):
             continue
-        due = meta.get("cleanup_due")
-        if due is None or int(due) > now:
-            continue
+        if meta.get("result_pending"):
+            hold = meta.get("hold_until")
+            if hold is not None and int(hold) > now:
+                continue  # 결과 답장 대기 중(최대 보관 안) → 지우지 않는다
+            # hold_until 지남 → 결과가 안 와도 정리(스레드가 영구히 남지 않게)
+        else:
+            due = meta.get("cleanup_due")
+            if due is None or int(due) > now:
+                continue
         tid = meta.get("thread_id")
         if tid:
             ok = delete_thread_and_anchor(state, tid, meta.get("parent_id")) == 0
             if ok:
                 meta["cleaned"] = True
                 meta.pop("cleanup_due", None)
+                meta.pop("result_pending", None)
+                meta.pop("hold_until", None)
                 changed = True
         else:
             # 스레드가 없던 옛 질문: 폼 메시지(앵커)라도 지운다
@@ -756,6 +900,8 @@ def cleanup_threads(state: dict) -> None:
             if code in (200, 204, 404):
                 meta["cleaned"] = True
                 meta.pop("cleanup_due", None)
+                meta.pop("result_pending", None)
+                meta.pop("hold_until", None)
                 changed = True
     if changed:
         save_state(state)
@@ -1038,7 +1184,7 @@ class Bridge:
         mark_answered(rid, text, text, self.state)
         # 스레드에 짧은 확인
         api("POST", f"/channels/{ch}/messages", {
-            "content": f"전달했습니다 → **{text[:200]}** (질문 #{meta.get('num')} 답으로 기록, 5분 뒤 이 스레드를 정리합니다.)",
+            "content": f"전달했습니다 → **{text[:200]}** (질문 #{meta.get('num')} 답으로 기록, 결과가 오면 이 스레드에 답장한 뒤 정리합니다.)",
             "allowed_mentions": {"parse": []},
         })
         print(f"thread free-text answer {rid}: {text[:60]}", flush=True)
