@@ -41,6 +41,9 @@ assert dw.CONSUME_NEW.endswith("scripts/consume_new.py"), dw.CONSUME_NEW
 print("dispatch_watch root:", dw.ROOT)
 PY
 
+echo "== decision result reply (no broker)"
+KEYRING_BUS_ROOT="$ROOT" python3 tests/decision_result_reply_test.py || fail=1
+
 echo "== dispatch_watch e2e (skipped if broker down)"
 # Use the same broker for the health gate and the e2e test (#19).
 export RPK_BROKERS="${RPK_BROKERS:-127.0.0.1:9092}"
