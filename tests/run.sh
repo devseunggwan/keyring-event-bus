@@ -41,6 +41,9 @@ assert dw.CONSUME_NEW.endswith("scripts/consume_new.py"), dw.CONSUME_NEW
 print("dispatch_watch root:", dw.ROOT)
 PY
 
+echo "== thread ingest (no broker)"
+python3 tests/test_thread_ingest.py || fail=1
+
 echo "== dispatch_watch e2e (skipped if broker down)"
 # Use the same broker for the health gate and the e2e test (#19).
 export RPK_BROKERS="${RPK_BROKERS:-127.0.0.1:9092}"
