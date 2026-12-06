@@ -72,6 +72,7 @@ CONTEXT_LABELS = {
     "안정하면":   ("if_no_decision",  None),   # 별칭: 미결정·if_none
     "링크":       ("link",            None),   # 별칭: link
     "원하는 것":  ("goal_prefix",     None),   # 별칭: 목표·goal
+    "페르소나":   ("persona",         "persona"),  # 별칭: persona — 라이브러리 id 만 인정
 }
 CONTEXT_ALIASES = {
     "왜": "배경", "이유": "배경", "background": "배경",
@@ -82,6 +83,7 @@ CONTEXT_ALIASES = {
     "미결정": "안정하면", "if_none": "안정하면",
     "link": "링크",
     "목표": "원하는 것", "goal": "원하는 것",
+    "persona": "페르소나",
 }
 
 
@@ -306,6 +308,27 @@ def option_lines(opts: list) -> list[str]:
     return out
 
 
+_PERSONA_IDS_CACHE: set[str] | None = None
+
+
+def _persona_ids() -> set[str]:
+    """conf/personas.json 의 persona id 집합(없거나 깨지면 빈 집합). 한 번만 읽는다."""
+    global _PERSONA_IDS_CACHE
+    if _PERSONA_IDS_CACHE is not None:
+        return _PERSONA_IDS_CACHE
+    ids: set[str] = set()
+    try:
+        with open(os.path.join(ROOT, "conf", "personas.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        personas = data.get("personas") if isinstance(data, dict) else None
+        if isinstance(personas, dict):
+            ids = {str(k) for k in personas.keys()}
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        ids = set()
+    _PERSONA_IDS_CACHE = ids
+    return ids
+
+
 def parse_context(text: str) -> tuple[str, dict]:
     """첫 줄=제목, 라벨 줄=컨텍스트, 나머지=goal. 라벨이 없으면 ({}, text) 그대로.
     확정 라벨(CONTEXT_LABELS/ALIASES)만 인식하고, 모르는 라벨 줄은 goal 에 보존한다.
@@ -349,6 +372,18 @@ def parse_context(text: str) -> tuple[str, dict]:
                         ctx["recommended"] = rest
                 elif field == "goal_prefix":
                     goal_prefix.append(rest)
+                elif kind == "persona":
+                    # 닫힌 어휘: 라이브러리(conf/personas.json)의 id 만 인정한다.
+                    # 모르는 값은 버리고 경고만 남긴다(자유 텍스트를 브리프로 승격하지 않음).
+                    pid = rest.split()[0].strip() if rest.strip() else ""
+                    allowed = _persona_ids()
+                    if pid and pid in allowed:
+                        ctx["persona"] = pid
+                    else:
+                        # 거부 표식을 남긴다 — 렌더 단계가 레인 기본값으로 폴백하지 않게.
+                        ctx["persona_rejected"] = True
+                        print(f"warn: 알 수 없는 persona 라벨 값 '{rest[:60]}' 무시"
+                              f"(허용: {', '.join(sorted(allowed)) or '없음'})", flush=True)
                 else:
                     ctx[field] = rest
                 continue

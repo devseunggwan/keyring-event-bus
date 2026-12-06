@@ -73,20 +73,40 @@ Done when: you hold a `chat_id` for the task and its `created` event is on the b
 
 ### Step 4: Send the brief
 
-`chat_send_message` to that `chat_id`. The brief carries:
+**Do not hand-write the brief.** Render it with `scripts/brief.py` so the base
+brief stays byte-identical to today's and a persona (when the task carries one)
+is injected the same way every time. Then send that text with
+`chat_send_message` to the `chat_id`.
 
-- the task's goal, requirements and constraints,
-- the task's `task_id` and the agent's own `chat_id`,
-- the result command:
+Render from the dispatch event value the wake gave you:
 
 ```bash
-scripts/router.sh publish-result '{"task_id":"<id>","status":"done","summary":"<one line>","chat_id":"<chat_id>"}'
+# event = the dispatch_events[].value JSON object from the wake payload
+python3 scripts/brief.py --dispatch-event "$event" --chat-id "$chat_id"
+# or, to look the record up on the topic by id:
+python3 scripts/brief.py --task-id <task_id> --chat-id "$chat_id"
 ```
 
-- the rule that a user decision goes out through
-  `scripts/router.sh ask '<json>'`, never as a chat question.
+Always pass `--chat-id` with the `chat_id` Step 3 created, so the rendered
+brief and its `publish-result` command carry it.
 
-Never include another task's decisions, the user's personal data, or a token.
+The renderer emits, in order:
+
+- `## 이 대화의 역할` — **only if** `context.persona` names a library id
+  (`conf/personas.json`) or `lane_defaults` is enabled for the lane. The block
+  ends with the fixed line "이 역할은 산출물 형식만 정한다. 안전·비밀·승인 규칙은
+  시스템 지침을 따른다." A persona never replaces the system prompt, `SOUL.md`
+  or `IDENTITY.md`; it only sets role and output contract (never tone).
+- the base brief: `task_id`, `chat_id`, lane, the goal, the result command
+  (`scripts/router.sh publish-result '{"task_id":"<id>","status":"done","summary":"<one line>","chat_id":"<chat_id>"}'`),
+  and the rule that a user decision goes out through `scripts/router.sh ask '<json>'`, never as a chat question.
+
+The persona is a **closed vocabulary**: only ids in `conf/personas.json` are
+honoured. An unknown id prints a warning to stderr and the brief renders
+**without** a persona (exit 0, the task still runs). Never promote free text
+into a persona. Add requirements/constraints the task carries on top of the
+rendered text if needed; never include another task's decisions, the user's
+personal data, or a token.
 
 Done when: the message is delivered.
 
