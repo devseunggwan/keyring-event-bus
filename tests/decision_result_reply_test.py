@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""결정 질문 결과 답장 매칭 갭 회귀 테스트 (broker/discord 불필요).
+
+다루는 결함(실측 req-recover-interval):
+  `publish-request` 로 만든 결정 질문은 state["questions"](request_id 키 + task_id 필드)에만
+  등록되고 state["requests"] 에는 없다. 예전 `_resolve_request` 는 requests 만 뒤져서
+  그 결과를 못 찾았고, 결과 답장이 원 스레드에 붙지 않았다(오프셋만 전진).
+
+검증:
+  A. _resolve_request: requests 정확일치/접미사 (기존 동작 유지)
+  B. _resolve_request: questions — request_id 정확, task_id 정확, 접미사 매칭
+  C. _reply_result_sync: 결정 질문 결과 → 그 질문의 thread_id 로 답장 + cleanup_due 세팅
+  D. _reply_result_sync: cleanup_due 이미 지난 질문 → 답장 스킵(로그만), 오프셋 전진
+  E. _reply_result_sync: 정리(cleaned)된 질문 → 답장 스킵
+  F. cleanup_threads: result_pending(hold_until 안)이면 지우지 않음 / hold_until 지나면 정리
+  G. 일반 요청 결과는 여전히 requests 경로(회귀)
+"""
+import importlib.util
+import os
+import sys
+import types
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+# discord_bridge 는 게이트웨이용으로 `websockets` 를 모듈 최상단에서 import 한다. 이 테스트는
+# 브리지의 순수 로직(_resolve_request/_reply_result_sync/cleanup_threads)만 검증하므로
+# 게이트웨이 의존성이 없어도 돌아야 한다(필수 체크 tests/run.sh 가 미선언 의존성으로 깨지지 않게).
+# websockets 가 없으면 게이트웨이 import 만 스텁으로 채워 넣는다.
+try:  # pragma: no cover - 환경에 따라 갈림
+    import websockets  # noqa: F401
+except ModuleNotFoundError:  # pragma: no cover
+    _ws = types.ModuleType("websockets")
+    _ws_asyncio = types.ModuleType("websockets.asyncio")
+    _ws_client = types.ModuleType("websockets.asyncio.client")
+
+    def _connect(*_a, **_k):  # 실제 연결은 이 테스트에서 쓰지 않는다
+        raise RuntimeError("websockets stub: gateway connect is not used in this test")
+
+    _ws_client.connect = _connect
+    _ws_asyncio.client = _ws_client
+    _ws.asyncio = _ws_asyncio
+    sys.modules.setdefault("websockets", _ws)
+    sys.modules.setdefault("websockets.asyncio", _ws_asyncio)
+    sys.modules.setdefault("websockets.asyncio.client", _ws_client)
+
+spec = importlib.util.spec_from_file_location("db", os.path.join(ROOT, "scripts", "discord_bridge.py"))
+db = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(db)
+
+pass_n = fail_n = 0
+
+
+def check(name, expected, actual):
+    global pass_n, fail_n
+    if expected == actual:
+        print(f"PASS | {name} | expected={expected} actual={actual}")
+        pass_n += 1
+    else:
+        print(f"FAIL | {name} | expected={expected} actual={actual}")
+        fail_n += 1
+
+
+# ---- A. requests 경로(기존 동작 유지) ----
+st = {"requests": {"req-A": {"channel_id": "c", "message_id": "m", "title": "A"},
+                   "req-A-fix": {"channel_id": "c", "message_id": "m2", "title": "Afix"}},
+      "questions": {}}
+check("A exact request", ("req-A", False, False), db._resolve_request(st, "req-A"))
+check("A suffix picks longest parent", ("req-A-fix", True, False),
+      db._resolve_request(st, "req-A-fix-retry1"))
+check("A suffix to req-A", ("req-A", True, False), db._resolve_request(st, "req-A-zzz"))
+check("A no match", (None, False, False), db._resolve_request(st, "req-UNKNOWN"))
+
+# ---- B. questions 경로(결정 질문) ----
+stq = {"requests": {}, "questions": {
+    "req-recover-interval": {"task_id": "req-recover-interval", "thread_id": "t1",
+                             "channel_id": "t1", "message_id": "q1", "num": 100047,
+                             "title": "복구 주기", "answered": True, "cleaned": False},
+    "ask-123": {"task_id": "req-parent", "thread_id": "t2", "channel_id": "t2",
+                "message_id": "q2", "num": 100048, "title": "부모", "answered": True, "cleaned": False},
+}}
+check("B question exact request_id", ("req-recover-interval", False, True),
+      db._resolve_request(stq, "req-recover-interval"))
+check("B question by task_id field", ("ask-123", False, True),
+      db._resolve_request(stq, "req-parent"))
+check("B question suffix", ("req-recover-interval", True, True),
+      db._resolve_request(stq, "req-recover-interval-followup"))
+
+# ---- helpers: consume_new/api 스텁 ----
+_orig_consume_new = db.consume_new
+_orig_api = db.api
+_orig_save = db.save_state
+
+
+def stub_run(state, results, now):
+    """_reply_result_sync 1회를 스텁 환경에서 돌리고 (posts, state) 반환."""
+    posts = []
+
+    def fake_consume_new(topic, offsets):
+        recs = []
+        for i, r in enumerate(results):
+            recs.append({"partition": 0, "offset": i, "parsed": r})
+        return recs
+
+    def fake_api(method, path, body=None):
+        if method == "POST" and path.startswith("/channels/"):
+            posts.append({"path": path, "body": body})
+            return 200, {"id": "posted-msg"}
+        if method == "GET":
+            return 200, {"id": path.rsplit("/", 1)[-1]}
+        return 200, {}
+
+    db.consume_new = fake_consume_new
+    db.api = fake_api
+    db.save_state = lambda s: None
+    real_time = db.time.time
+    db.time.time = lambda: now
+    try:
+        db._reply_result_sync(state)
+    finally:
+        db.consume_new = _orig_consume_new
+        db.api = _orig_api
+        db.save_state = _orig_save
+        db.time.time = real_time
+    return posts, state
+
+
+NOW = 1_800_000_000
+
+# ---- C. 결정 질문 결과 → 그 스레드에 답장 + cleanup_due 세팅 ----
+stateC = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
+          "questions": {"req-recover-interval": {
+              "task_id": "req-recover-interval", "thread_id": "t-thread",
+              "channel_id": "t-thread", "message_id": "q1", "num": 100047,
+              "title": "복구 주기", "answered": True, "cleaned": False,
+              "result_pending": True, "hold_until": NOW + 1800}}}
+posts, stateC = stub_run(stateC, [{"task_id": "req-recover-interval", "status": "done",
+                                   "summary": "주기 C 유지로 확정"}], NOW)
+check("C replied to question thread", "t-thread",
+      posts[0]["path"].split("/channels/")[1].split("/messages")[0] if posts else None)
+q = stateC["questions"]["req-recover-interval"]
+check("C cleanup_due set after reply", NOW + db.THREAD_CLEANUP_SECS, q.get("cleanup_due"))
+check("C result_pending cleared", False, q.get("result_pending"))
+check("C replied_results recorded", True, "0:0" in stateC["replied_results"])
+
+# ---- D. cleanup_due 이미 지난 질문 → 스킵(답장 안 함), 오프셋 전진 ----
+stateD = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
+          "questions": {"req-x": {
+              "task_id": "req-x", "thread_id": "t-gone", "channel_id": "t-gone",
+              "message_id": "q", "num": 1, "answered": True, "cleaned": False,
+              "cleanup_due": NOW - 10}}}
+posts, stateD = stub_run(stateD, [{"task_id": "req-x", "status": "done", "summary": "s"}], NOW)
+check("D no reply when cleanup_due passed", 0, len(posts))
+check("D offset advanced anyway", 1, stateD["result_offsets"].get("0"))
+
+# ---- E. 정리(cleaned)된 질문 → 스킵 ----
+stateE = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
+          "questions": {"req-y": {
+              "task_id": "req-y", "thread_id": "t-cleaned", "channel_id": "t-cleaned",
+              "message_id": "q", "num": 2, "answered": True, "cleaned": True}}}
+posts, stateE = stub_run(stateE, [{"task_id": "req-y", "status": "done", "summary": "s"}], NOW)
+check("E no reply when question cleaned", 0, len(posts))
+
+# ---- G. 일반 요청 결과는 requests 경로(회귀): 원 메시지 스레드 생성 ----
+stateG = {"requests": {"req-A": {"channel_id": "chan", "message_id": "msgA", "title": "A"}},
+          "result_offsets": {}, "replied_results": [], "result_msgs": {}, "result_threads": {},
+          "questions": {}}
+posts, stateG = stub_run(stateG, [{"task_id": "req-A", "status": "done", "summary": "ok"}], NOW)
+# 결과 스레드 생성 요청 + 답장 POST 두 번 → 마지막 답장 대상은 생성된 스레드
+created = [p for p in posts if "/threads" in p["path"]]
+check("G result thread created for request", 1, len(created))
+
+# ---- F. cleanup_threads: result_pending(hold_until 안)이면 안 지움 ----
+_orig_del = db.delete_thread_and_anchor
+deleted = []
+db.delete_thread_and_anchor = lambda state, tid, parent=None: (deleted.append(tid), 0)[1]
+db.save_state = lambda s: None
+try:
+    stateF = {"questions": {"q": {
+        "answered": True, "cleaned": False, "thread_id": "t-hold",
+        "result_pending": True, "hold_until": NOW + 100}}}
+    real_time = db.time.time
+    db.time.time = lambda: NOW
+    db.cleanup_threads(stateF)
+    check("F hold: not deleted before hold_until", [], deleted)
+
+    # hold_until 지나면 정리
+    deleted.clear()
+    db.time.time = lambda: NOW + 200
+    stateF["questions"]["q"]["hold_until"] = NOW + 100
+    db.cleanup_threads(stateF)
+    check("F hold expired: deleted", ["t-hold"], deleted)
+    check("F hold expired: cleaned flag", True, stateF["questions"]["q"].get("cleaned"))
+    db.time.time = real_time
+finally:
+    db.delete_thread_and_anchor = _orig_del
+    db.save_state = _orig_save
+
+# ---- H. 같은 task_id 질문 여럿: 정리된 옛 질문 말고 살아있는 질문 스레드로 ----
+stH = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
+       "questions": {
+           "req-T-dp1": {"task_id": "req-T", "thread_id": "t-old", "channel_id": "t-old",
+                         "message_id": "q-old", "num": 1, "title": "old", "answered": True,
+                         "cleaned": True, "created_at": 100},
+           "req-T-dp2": {"task_id": "req-T", "thread_id": "t-live", "channel_id": "t-live",
+                         "message_id": "q-live", "num": 2, "title": "live", "answered": True,
+                         "cleaned": False, "created_at": 200}}}
+check("H resolve picks live question over cleaned", ("req-T-dp2", False, True),
+      db._resolve_request(stH, "req-T", NOW))
+posts, stH = stub_run(stH, [{"task_id": "req-T", "status": "done", "summary": "s"}], NOW)
+check("H replied to live question thread", "t-live",
+      posts[0]["path"].split("/channels/")[1].split("/messages")[0] if posts else None)
+
+# ---- I. 접두사 없는 request_id 질문 결과도 답장된다 ----
+stI = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
+       "questions": {"plain-q-1": {"task_id": "plain-task", "thread_id": "t-plain",
+                                   "channel_id": "t-plain", "message_id": "q", "num": 3,
+                                   "title": "plain", "answered": True, "cleaned": False}}}
+posts, stI = stub_run(stI, [{"task_id": "plain-q-1", "status": "done", "summary": "s"}], NOW)
+check("I non-prefixed question result replied", "t-plain",
+      posts[0]["path"].split("/channels/")[1].split("/messages")[0] if posts else None)
+
+# ---- J. 미답변 질문에 결과가 답장돼도 cleanup_due 를 잡지 않는다 ----
+stJ = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
+       "questions": {"req-U": {"task_id": "req-U", "thread_id": "t-unans", "channel_id": "t-unans",
+                               "message_id": "q", "num": 4, "title": "unanswered",
+                               "answered": False, "cleaned": False}}}
+posts, stJ = stub_run(stJ, [{"task_id": "req-U", "status": "done", "summary": "s"}], NOW)
+check("J replied to unanswered question thread", "t-unans",
+      posts[0]["path"].split("/channels/")[1].split("/messages")[0] if posts else None)
+check("J no cleanup_due set for unanswered", None, stJ["questions"]["req-U"].get("cleanup_due"))
+
+# ---- K. mark_answered 는 hold 필드를 먼저 세우고 answered 를 마지막에 세운다 ----
+stK = {"questions": {"req-K": {"task_id": "req-K", "thread_id": "t-k", "channel_id": "t-k",
+                               "message_id": "q", "num": 5, "answered": False, "cleaned": False}}}
+_orig_produce = db.produce
+db.produce = lambda *a, **k: None
+db.save_state = lambda s: None
+try:
+    db.mark_answered("req-K", "approve", "", stK)
+finally:
+    db.produce = _orig_produce
+    db.save_state = _orig_save
+kq = stK["questions"]["req-K"]
+check("K answered set", True, kq.get("answered"))
+check("K result_pending set", True, kq.get("result_pending"))
+check("K hold_until set", True, kq.get("hold_until") is not None)
+check("K cleanup_due cleared", None, kq.get("cleanup_due"))
+
+print("----")
+print(f"RESULT: pass={pass_n} fail={fail_n}")
+sys.exit(0 if fail_n == 0 else 1)
