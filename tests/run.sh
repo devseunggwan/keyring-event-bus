@@ -18,6 +18,9 @@ done < <(find scripts hooks tests -type f -name '*.sh')
 echo "== python compile"
 python3 -m py_compile scripts/*.py || fail=1
 
+echo "== decision lifecycle (pure, no broker)"
+python3 tests/decision_lifecycle_test.py || fail=1
+
 echo "== path resolution"
 KEYRING_BUS_ROOT="$ROOT" python3 - <<'PY' || fail=1
 import importlib.util, os

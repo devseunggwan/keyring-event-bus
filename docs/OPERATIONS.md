@@ -58,6 +58,49 @@ to `orchestration.decisions`, and the routing hooks wake the console. Results
 for Discord-originated requests are replied into the request's thread with a
 confirm button that deletes the message.
 
+### Decision lifecycle (deadline, reminder, default)
+
+A question can carry `deadline` and `if_no_decision` in its ask-v2 payload. The
+bridge records both at post time (`deadline_ts` epoch and a `lifecycle` counter
+on the question record) and, on every poll, runs `process_decision_lifecycle`
+(pure judgement in `scripts/decision_lifecycle.py`):
+
+```
+question posted ──▶ answered? ──▶ answer read → orchestration.decisions → cleanup
+        │
+        └─ deadline passes, still unanswered
+              │
+              ├─ thread already gone? ──▶ expire (no reminder, avoids 404)
+              │
+              ├─ reminders < 3 ──▶ re-alert in the SAME thread ("아직 안 정하셨어요",
+              │        at most 3, then every 6h) → state/decision_overdue.jsonl
+              │
+              └─ reminders spent + 6h grace ──▶ apply if_no_decision
+                       ├─ proceed / abort on a SAFE decision → produce decisions
+                       │     with source "auto:if_no_decision" and close the thread
+                       └─ hold, or the decision is irreversible → HOLD only
+                             (thread + buttons stay; a human still decides)
+```
+
+Rules:
+
+- **Reminders**: first one right after the deadline, then at most once every
+  `REMINDER_INTERVAL_SECS` (6h), capped at `MAX_REMINDERS` (3). The count lives
+  in the question's `lifecycle.reminders_sent`; once spent the bridge stops
+  reminding and waits one `FINAL_GRACE_SECS` (6h) before applying a default.
+- **`if_no_decision`**: parsed to `proceed` / `abort` / `hold`. `proceed` runs
+  the recommended option, `abort` cancels, `hold` keeps waiting. An unreadable
+  or missing value is treated as `hold`.
+- **Irreversible guard**: if the question touches money, accounts, credentials,
+  deletion, deploy/merge/push, publishing or a contract (title, why, facts or
+  options), the default is **never** auto-applied — it holds for a human. The
+  overdue log records `irreversible: true` and `auto_blocked: true`.
+- **Expired threads**: if the thread is already deleted (404), the bridge does
+  not try to re-alert; it marks the question `expired`/`cleaned` so it drops out
+  of tracking without a 404 loop.
+- Every reminder, expiry, hold and auto-application is appended to
+  `state/decision_overdue.jsonl` for audit.
+
 ## Recovery
 
 - **Survives a restart**: `redpanda-data`, config, topics, code, the token file.
@@ -91,6 +134,12 @@ queued task is silently lost.
 - **Missing-question audit**: `audit_missing_questions.py` flags results that
   ask for a decision but never posted a decision request. It detects only; it
   does not post a question by itself.
+- **Decision expiry**: an unanswered question past its `deadline` is re-alerted
+  in its own thread (max 3, 6h apart) and then has its `if_no_decision` applied
+  — but only `proceed`/`abort` on a safe decision. Irreversible decisions
+  (money, accounts, deploy, deletion) always hold for a human. `state/
+  decision_overdue.jsonl` keeps the audit trail; a dead thread is expired, not
+  re-alerted.
 
 ## Tool-failure discipline
 

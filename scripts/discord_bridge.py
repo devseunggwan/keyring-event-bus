@@ -27,6 +27,13 @@ from urllib.parse import quote
 import websockets
 from websockets.asyncio.client import connect
 
+# 순수 판정 로직은 같은 폴더의 decision_lifecycle.py 에 있다(브로커·디스코드 없이 테스트 가능).
+import importlib.util as _ilu
+_spec = _ilu.spec_from_file_location(
+    "decision_lifecycle", str(Path(__file__).resolve().parent / "decision_lifecycle.py"))
+dl = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(dl)
+
 def _bus_root() -> str:
     """Harness root: KEYRING_BUS_ROOT if set, else the checkout this file lives in."""
     env = os.environ.get("KEYRING_BUS_ROOT")
@@ -37,6 +44,7 @@ def _bus_root() -> str:
 
 ROOT = _bus_root()
 STATE_PATH = os.path.join(ROOT, "state", "discord_bridge.json")
+OVERDUE_PATH = os.path.join(ROOT, "state", "decision_overdue.jsonl")
 BROKERS = os.environ.get("RPK_BROKERS", "127.0.0.1:9092")
 REQ_TOPIC = "orchestration.decision_requests"
 ANS_TOPIC = "orchestration.decisions"
@@ -504,6 +512,11 @@ def post_pending_sync(state: dict) -> None:
                 "if_no_decision", "deadline", "link", "body", "goal") if req.get(k)},
             "answered": False, "cleaned": False,
             "created_at": int(time.time()),
+            # 마감 수명주기: 게시 시점에 마감을 epoch 로 고정해 두고, 재알림 횟수를
+            # lifecycle 에 센다. 마감이 없으면 None → 수명주기 없음.
+            "deadline_ts": dl.parse_deadline(req.get("deadline")),
+            "lifecycle": {"reminders_sent": 0, "last_reminder_at": None,
+                          "expired": False, "auto_applied": False, "finalized": False},
         }
         offs[part] = nxt
         save_state(state)
@@ -649,7 +662,8 @@ def prune_questions(state: dict) -> None:
         return
     done = sorted(
         ((k, v) for k, v in qs.items()
-         if v.get("answered") and v.get("cleaned") and not v.get("cleanup_due")),
+         if (v.get("answered") or v.get("expired")) and v.get("cleaned")
+         and not v.get("cleanup_due")),
         key=lambda kv: kv[1].get("created_at") or 0,
     )
     drop = len(qs) - MAX_QUESTIONS
@@ -709,6 +723,144 @@ def mark_answered(rid: str, decision: str, note: str, state: dict) -> None:
     if tid:
         api("PATCH", f"/channels/{tid}", {"archived": True})
     print(f"answered {rid}: {decision} (cleanup in {THREAD_CLEANUP_SECS}s)", flush=True)
+
+
+def _append_overdue(rec: dict) -> None:
+    """state/decision_overdue.jsonl 에 재알림·만료·자동적용 이력을 한 줄씩 남긴다."""
+    try:
+        os.makedirs(os.path.dirname(OVERDUE_PATH), exist_ok=True)
+        with open(OVERDUE_PATH, "a") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        traceback.print_exc()
+
+
+def _thread_alive(tid: str | None) -> bool | None:
+    """스레드가 살아있는지 확인한다. 확인 불가면 None(재알림 보류 아님, 그냥 시도)."""
+    if not tid:
+        return False
+    code, ch = api("GET", f"/channels/{tid}")
+    if code == 200 and isinstance(ch, dict):
+        return True
+    if code in (403, 404):
+        return False
+    return None
+
+
+def process_decision_lifecycle(state: dict, now: float | None = None) -> int:
+    """마감 지난 미답 질문을 재알림하고, 다 소진하면 기본값을 적용한다.
+
+    순수 판정은 dl.next_action 이 한다. 여기서는 디스코드 호출·상태 저장·발행만.
+    반환: 이번 회차에 상태가 바뀐 질문 수.
+    """
+    if now is None:
+        now = time.time()
+    qs = state.get("questions") or {}
+    changed = 0
+    for rid, meta in list(qs.items()):
+        try:
+            if meta.get("answered") or meta.get("cleaned"):
+                continue
+            act = dl.next_action(meta, now, thread_alive=None)
+            kind = act.get("action")
+            if kind == "none":
+                continue
+
+            if kind == "remind":
+                alive = _thread_alive(meta.get("thread_id"))
+                if alive is False:
+                    # 스레드가 이미 삭제됨 → 재알림하지 않고 expire 처리(404 회피).
+                    act = {"action": "expire"}
+                    kind = "expire"
+                else:
+                    n = act["n"]
+                    code, _ = api("POST", f"/channels/{meta['thread_id']}/messages",
+                                  {"content": dl.reminder_text(n),
+                                   "allowed_mentions": {"users": [USER_ID]}})
+                    if code not in (200, 201):
+                        print(f"reminder post failed {rid} #{n} -> {code}", flush=True)
+                        if code == 404:
+                            act = {"action": "expire"}
+                            kind = "expire"
+                        else:
+                            continue  # 일시 오류: 상태 바꾸지 않고 다음 폴에서 재시도
+                    else:
+                        lc = dl.lifecycle_of(meta, now)
+                        lc["reminders_sent"] = n
+                        lc["last_reminder_at"] = int(now)
+                        meta["lifecycle"] = lc
+                        _append_overdue({"ts": int(now), "rid": rid, "task_id": meta.get("task_id"),
+                                         "event": "remind", "n": n,
+                                         "title": meta.get("title"), "num": meta.get("num")})
+                        save_state(state)
+                        changed += 1
+                        print(f"reminded {rid} ({n}/{dl.MAX_REMINDERS})", flush=True)
+                        continue
+
+            if kind == "expire":
+                lc = dl.lifecycle_of(meta, now)
+                lc["expired"] = True
+                lc["finalized"] = True
+                meta["lifecycle"] = lc
+                meta["expired"] = True
+                meta["cleaned"] = True  # 스레드가 이미 없으니 정리할 것도 없다
+                _append_overdue({"ts": int(now), "rid": rid, "task_id": meta.get("task_id"),
+                                 "event": "expired", "reason": "thread gone",
+                                 "title": meta.get("title"), "num": meta.get("num")})
+                save_state(state)
+                changed += 1
+                print(f"expired {rid} (thread gone)", flush=True)
+                continue
+
+            if kind == "finalize":
+                applied = act["apply"]
+                auto = bool(act.get("auto"))
+                decision = dl.apply_label(applied, meta)
+                lc = dl.lifecycle_of(meta, now)
+                lc["finalized"] = True
+                lc["auto_applied"] = applied if auto else "hold"
+                meta["lifecycle"] = lc
+                # hold 는 사용자 몫으로 남긴다(답으로 확정하지 않음) — 스레드·버튼 유지.
+                if applied == "hold":
+                    meta["held"] = True
+                    _append_overdue({"ts": int(now), "rid": rid, "task_id": meta.get("task_id"),
+                                     "event": "hold", "irreversible": act.get("irreversible"),
+                                     "auto_blocked": auto,
+                                     "title": meta.get("title"), "num": meta.get("num")})
+                    save_state(state)
+                    changed += 1
+                    print(f"held {rid} (if_no_decision=hold / irreversible)", flush=True)
+                    continue
+                # proceed / abort → decisions 토픽에 auto 표기로 발행하고 질문을 닫는다.
+                meta["answered"] = True
+                meta["decision"] = decision
+                meta["cleanup_due"] = int(now) + THREAD_CLEANUP_SECS
+                save_state(state)
+                produce(ANS_TOPIC, {
+                    "task_id": meta.get("task_id"),
+                    "decision": decision,
+                    "note": f"auto:if_no_decision ({applied})",
+                    "question_no": meta.get("num"),
+                    "message_id": meta.get("message_id"),
+                    "source": "auto:if_no_decision",
+                    "context": meta.get("context") or {},
+                })
+                api("PATCH", f"/channels/{meta['channel_id']}/messages/{meta['message_id']}",
+                    {"content": f"⏰ 마감이 지나 **{decision}** 으로 처리했습니다. "
+                                f"(질문 #{meta.get('num')})", "components": []})
+                tid = meta.get("thread_id")
+                if tid:
+                    api("PATCH", f"/channels/{tid}", {"archived": True})
+                _append_overdue({"ts": int(now), "rid": rid, "task_id": meta.get("task_id"),
+                                 "event": "auto_applied", "apply": applied,
+                                 "title": meta.get("title"), "num": meta.get("num")})
+                changed += 1
+                print(f"auto-applied {rid}: {applied} ({decision})", flush=True)
+                continue
+        except Exception:
+            traceback.print_exc()
+            continue
+    return changed
 
 
 def delete_thread_and_anchor(state: dict, tid: str, parent_id: str | None = None) -> int:
@@ -1241,6 +1393,11 @@ class Bridge:
                 traceback.print_exc()
             try:
                 await asyncio.to_thread(cleanup_threads, self.state)
+            except Exception:
+                traceback.print_exc()
+            # 마감 지난 미답 질문 재알림 + 기본값 적용(수명주기).
+            try:
+                await asyncio.to_thread(process_decision_lifecycle, self.state)
             except Exception:
                 traceback.print_exc()
             try:
