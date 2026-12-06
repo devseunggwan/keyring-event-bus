@@ -82,18 +82,21 @@ Render from the dispatch event value the wake gave you:
 
 ```bash
 # event = the dispatch_events[].value JSON object from the wake payload
-python3 scripts/brief.py --dispatch-event "$event"
+python3 scripts/brief.py --dispatch-event "$event" --chat-id "$chat_id"
 # or, to look the record up on the topic by id:
-python3 scripts/brief.py --task-id <task_id>
+python3 scripts/brief.py --task-id <task_id> --chat-id "$chat_id"
 ```
+
+Always pass `--chat-id` with the `chat_id` Step 3 created, so the rendered
+brief and its `publish-result` command carry it.
 
 The renderer emits, in order:
 
 - `## 이 대화의 역할` — **only if** `context.persona` names a library id
   (`conf/personas.json`) or `lane_defaults` is enabled for the lane. The block
-  ends with the fixed line "이 역할은 말투·산출물 형식을 정한다. 안전·비밀·승인
-  규칙은 시스템 지침을 따른다." A persona never replaces the system prompt,
-  `SOUL.md` or `IDENTITY.md`; it only sets role and output contract.
+  ends with the fixed line "이 역할은 산출물 형식만 정한다. 안전·비밀·승인 규칙은
+  시스템 지침을 따른다." A persona never replaces the system prompt, `SOUL.md`
+  or `IDENTITY.md`; it only sets role and output contract (never tone).
 - the base brief: `task_id`, `chat_id`, lane, the goal, the result command
   (`scripts/router.sh publish-result '{"task_id":"<id>","status":"done","summary":"<one line>","chat_id":"<chat_id>"}'`),
   and the rule that a user decision goes out through `scripts/router.sh ask '<json>'`, never as a chat question.

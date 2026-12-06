@@ -29,7 +29,9 @@ ROOT = os.path.abspath(os.environ.get("KEYRING_BUS_ROOT")
 LIBRARY_PATH = os.path.join(ROOT, "conf", "personas.json")
 
 # 불변식 1: 이 문구는 페르소나 블록에 항상 붙는다. 시스템 규칙을 덮지 않는다는 선언.
-PERSONA_SAFETY_LINE = ("이 역할은 말투·산출물 형식을 정한다. 안전·비밀·승인 규칙은 "
+# 불변식 1·5: 이 문구는 페르소나 블록에 항상 붙는다. 역할은 산출물 형식만 정하고,
+# 말투는 SOUL.md 소관, 시스템 안전 규칙은 그대로라는 선언(설계 §4.3).
+PERSONA_SAFETY_LINE = ("이 역할은 산출물 형식만 정한다. 안전·비밀·승인 규칙은 "
                        "시스템 지침을 따른다.")
 PERSONA_BLOCK_HEADER = "## 이 대화의 역할"
 
@@ -90,6 +92,10 @@ def resolve_persona(context: dict, lane: str, library: dict) -> dict | None:
     호출자(CLI)가 경고를 남기도록, 여기서는 조용히 None 을 돌려준다.
     """
     context = context or {}
+    # Discord 입구에서 거부된 persona 는 표식(persona_rejected)으로 남는다.
+    # 그러면 레인 기본값으로 폴백하지 않는다(두 입구가 같은 결과를 내도록).
+    if context.get("persona_rejected"):
+        return None
     explicit = context.get("persona")
     if isinstance(explicit, str) and explicit.strip():
         persona = _persona_by_id(explicit, library)
@@ -244,6 +250,7 @@ def main(argv=None) -> int:
     ap.add_argument("--dispatch-event", help="dispatch 이벤트 JSON 문자열")
     ap.add_argument("--render", help="task/dispatch 값 JSON 문자열(테스트용)")
     ap.add_argument("--task-id", help="dispatch 토픽에서 찾을 task_id")
+    ap.add_argument("--chat-id", help="Step 3 에서 만든 새 chat_id(브리프·결과 명령에 들어간다)")
     ap.add_argument("--strict", action="store_true",
                     help="알 수 없는 persona id 면 exit 2 (검증/CI 용)")
     args = ap.parse_args(argv)
@@ -252,6 +259,7 @@ def main(argv=None) -> int:
     event = _load_dispatch_event(args)
     # dispatch 이벤트는 그 자체가 task+dispatch value 를 겸한다.
     task = {"task_id": event.get("task_id"), "lane": event.get("lane"),
+            "chat_id": args.chat_id or event.get("chat_id") or "",
             "context": event.get("context") or {}, "goal": event.get("goal")}
 
     explicit = (task.get("context") or {}).get("persona")

@@ -146,6 +146,31 @@ check("injection: warns", "알 수 없는 persona id" in err)
 check("resolve: explicit impl", (brief.resolve_persona({"persona": "impl"}, "ops", lib()) or {}).get("id") == "impl")
 check("resolve: none", brief.resolve_persona({}, "build", lib()) is None)
 
+# 9) chat_id 가 브리프·결과 명령에 실린다(CLI --chat-id) — CodeRabbit 지적 2
+buf, errbuf = io.StringIO(), io.StringIO()
+with redirect_stdout(buf), redirect_stderr(errbuf):
+    brief.main(["--render", json.dumps({"task_id": "req-c", "lane": "build",
+                                        "goal": "해라", "context": {"goal": "해라"}}),
+                "--chat-id", "chat-abc-123"])
+out = buf.getvalue()
+check("chat-id: in brief", "chat-abc-123" in out)
+check("chat-id: in result command", '\"chat_id\":\"chat-abc-123\"' in out)
+
+# 10) persona_rejected 표식이 있으면 레인 기본값으로 폴백하지 않는다 — CodeRabbit 지적 3
+library = json.loads(json.dumps(lib()))
+library["lane_defaults"] = {"enabled": True, "build": "impl"}
+t = ev(lane="build", context={"goal": "해라", "persona_rejected": True})
+out, _ = render_capture({"task_id": t["task_id"], "lane": "build",
+                         "context": t["context"]}, t, library)
+check("rejected: no lane fallback", brief.PERSONA_BLOCK_HEADER not in out)
+check("rejected: resolve returns None",
+      brief.resolve_persona({"persona_rejected": True}, "build", library) is None)
+
+# 11) 안전 고정 문구가 '산출물 형식만'(말투 아님) — CodeRabbit 지적 1 / 설계 §3.5
+check("safety-line: output-format only",
+      "산출물 형식만 정한다" in brief.PERSONA_SAFETY_LINE
+      and "말투" not in brief.PERSONA_SAFETY_LINE)
+
 print()
 if failures:
     print(f"FAILED ({len(failures)}): {', '.join(failures)}")

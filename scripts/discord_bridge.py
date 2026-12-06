@@ -380,6 +380,8 @@ def parse_context(text: str) -> tuple[str, dict]:
                     if pid and pid in allowed:
                         ctx["persona"] = pid
                     else:
+                        # 거부 표식을 남긴다 — 렌더 단계가 레인 기본값으로 폴백하지 않게.
+                        ctx["persona_rejected"] = True
                         print(f"warn: 알 수 없는 persona 라벨 값 '{rest[:60]}' 무시"
                               f"(허용: {', '.join(sorted(allowed)) or '없음'})", flush=True)
                 else:
