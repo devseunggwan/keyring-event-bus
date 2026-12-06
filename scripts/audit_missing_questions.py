@@ -62,11 +62,13 @@ META = re.compile(
 DATA_FLAGS = re.compile(r"(단계확인필요|연차확인필요|연봉확인필요)", re.IGNORECASE)
 # 2-c) 목록 마커로 시작하는 항목(※ - · * •)은 라벨/값 안내다.
 LIST_MARKER = re.compile(r"^\s*[※\-·*•]\s*")
-# 2-d) 문장 종결 모양 — 요청형은 물음표나 서술/청유 종결 어미로 끝난다(끝 마침표 허용).
-TERMINATION = re.compile(
-    r"(\?|。|습니다|합니다|해요|해\s*주세요|주세요|부탁드립니다|부탁드려요|"
-    r"할까요|할지|하시겠|고를까요|갈까요)[.!?。]*\s*$"
+# 2-d) 요청형 문장 종결 어휘 — REQUEST_PATTERNS 의 필요합니다/필요해요/필요함 을 모두 포함해
+#      judge()·is_definite_request() 가 같은 어휘를 쓰도록 단일 출처로 둔다(끝 마침표 허용).
+_REQUEST_ENDINGS = (
+    r"\?|。|습니다|합니다|해요|해\s*주세요|주세요|부탁드립니다|부탁드려요|"
+    r"할까요|할지|하시겠|고를까요|갈까요|필요합니다|필요해요|필요함"
 )
+TERMINATION = re.compile(r"(" + _REQUEST_ENDINGS + r")[.!?。]*\s*$")
 # 3) 테스트/검증 레코드는 감사 대상이 아니다.
 TEST_PREFIX = ("test-", "test_", "audit-", "audit_", "verify", "smoke", "e2e", "live-", "probe")
 
@@ -93,15 +95,14 @@ def _is_data_label(sentence: str) -> bool:
 
 
 def _match_request(sentence: str):
-    """한 문장에서 요청형 매치를 찾는다. 매치 직후가 콜론이면 라벨이므로 매치 아님."""
+    """한 문장에서 요청형 매치를 찾는다. 매치 직후가 콜론이면 라벨이라 그 매치는 건너뛰고,
+    같은 패턴의 다음 매치를 계속 본다(콜론 라벨 뒤에 진짜 요청이 이어질 수 있다)."""
     for pat in REQUEST_PATTERNS:
-        m = pat.search(sentence)
-        if not m:
-            continue
-        tail = sentence[m.end():m.end() + 1]
-        if tail in (":", "："):
-            continue  # "확인 필요:" 같은 라벨
-        return m.group(0)
+        for m in pat.finditer(sentence):
+            tail = sentence[m.end():m.end() + 1]
+            if tail in (":", "："):
+                continue  # "확인 필요:" 같은 라벨 — 이 매치는 요청 아님, 다음 매치로
+            return m.group(0)
     return None
 
 
@@ -128,11 +129,10 @@ def judge(res: dict) -> tuple[bool, str]:
 
 def is_definite_request(summary: str) -> bool:
     """자동 발행 직전 좁은 재확인 — 사용자 결정을 확실히 요구하는 문장만 True.
-    물음표로 끝나거나, 청유/서술 종결(해 주세요·부탁드립니다·필요합니다·할까요)이 있는
-    요청형 문장이 하나라도 있어야 한다. 라벨·데이터플래그는 통과 못 한다."""
-    strict = re.compile(
-        r"(\?|해\s*주세요|부탁드립니다|부탁드려요|필요합니다|할까요|하시겠|고를까요)[.!?。]*\s*$"
-    )
+    물음표로 끝나거나, 청유/서술 종결(해 주세요·부탁드립니다·필요합니다/필요해요/필요함·할까요)이
+    있는 요청형 문장이 하나라도 있어야 한다. 라벨·데이터플래그는 통과 못 한다.
+    종결 어휘는 TERMINATION 과 같은 단일 출처(_REQUEST_ENDINGS)를 쓴다."""
+    strict = re.compile(r"(" + _REQUEST_ENDINGS + r")[.!?。]*\s*$")
     for raw in _sentences(summary):
         s = raw.strip()
         if not s or META.search(s) or _is_data_label(s):
@@ -142,6 +142,14 @@ def is_definite_request(summary: str) -> bool:
         if _match_request(s):
             return True
     return False
+
+
+def should_publish(res: dict) -> bool:
+    """자동 발행 직전 좁은 재확인 게이트. needs_user=true 는 명시적 플래그라 통과,
+    그 밖에는 summary 가 확실한 요청형 문장이어야 발행한다(데이터 라벨 오탐 차단)."""
+    if res.get("needs_user") is True:
+        return True
+    return is_definite_request(res.get("summary") or "")
 
 
 def auto_publish(tid: str, summary: str) -> bool:
@@ -235,6 +243,24 @@ def save(path, obj):
     os.replace(tmp, path)
 
 
+def note_request_id(have_q: set[str], tid: str, rid: str) -> None:
+    """게시된 요청 하나를 have_q 에 반영한다. request_id 접미(-auto/-dpN/-approve)를
+    원 task_id 로도 인식해, 자동 발행분이 '이미 게시됨'으로 정리되게 한다."""
+    if tid:
+        have_q.add(tid)
+    m = re.match(r"(.+)-(auto|dp\d+|approve|approve\d+)$", rid or "")
+    if m:
+        have_q.add(m.group(1))
+
+
+def bridge_question_task_ids(bridge: dict) -> set[str]:
+    """discord_bridge.json 의 questions 키에서 원 task_id 집합을 뽑는다(자동 발행분 포함)."""
+    have: set[str] = set()
+    for rid in (bridge.get("questions") or {}).keys():
+        note_request_id(have, "", rid)
+    return have
+
+
 def main() -> int:
     os.makedirs(STATE, exist_ok=True)
     st = load(AUDIT_STATE, {})
@@ -245,14 +271,6 @@ def main() -> int:
     #    (가) decision_requests 토픽  (나) state/discord_bridge.json 의 questions 키.
     #    request_id 에 -auto / -dp1 / -approve 접미가 붙어도 원 task_id 로 인식한다.
     have_q: set[str] = set()
-
-    def _note_request(tid: str, rid: str) -> None:
-        if tid:
-            have_q.add(tid)
-        # request_id 가 {tid}-auto / {tid}-dp1 / {tid}-approve 형태면 원 task_id 추출
-        m = re.match(r"(.+)-(auto|dp\d+|approve|approve\d+)$", rid or "")
-        if m:
-            have_q.add(m.group(1))
 
     reqs = _run([os.path.join(ROOT, "scripts", "consume_all.sh"), "orchestration.decision_requests"])
     for line in (reqs.stdout.decode() or "").splitlines():
@@ -267,12 +285,11 @@ def main() -> int:
             continue
         if not v:
             continue
-        _note_request(v.get("task_id"), v.get("request_id") or "")
+        note_request_id(have_q, v.get("task_id"), v.get("request_id") or "")
 
     # (나) 브리지 상태 파일의 questions 키 — 자동 발행분은 여기에만 남는다.
     bridge = load(os.path.join(STATE, "discord_bridge.json"), {})
-    for rid in (bridge.get("questions") or {}).keys():
-        _note_request("", rid)
+    have_q |= bridge_question_task_ids(bridge)
 
     # 2) 새 결과를 검사
     new_viol = 0
@@ -315,7 +332,8 @@ def main() -> int:
             continue
 
         # 자동 발행 직전 좁은 재확인 — 데이터 라벨 오탐이면 발행하지 않고 오탐으로만 남긴다.
-        if not is_definite_request(summary):
+        # 단, needs_user=true 는 명시적 플래그라 문장 재확인 없이 통과시킨다(감사의 폴백 보존).
+        if not should_publish(res):
             st.setdefault("false_positives", []).append(
                 {"task_id": tid, "key": key, "reason": "not-definite-request", "ts": int(time.time())})
             st["false_positives"] = st["false_positives"][-500:]

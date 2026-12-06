@@ -54,20 +54,18 @@ check("(d) '사용자 결정이 필요합니다.' 적발", True,
 check("(e) '배포할까요?' 적발", True,
       judged("배포할까요?"))
 
-# (f) -auto 키가 있으면 재적발 안 함 (have_q 구성 로직 검증)
+# (f) -auto 키가 있으면 재적발 안 함 — 프로덕션 헬퍼(note_request_id)를 직접 exercise
 have_q = set()
-amq_req = [{"task_id": "req-x", "request_id": "req-x-auto"}]
-# main() 내부 _note_request 와 같은 규칙을 재현
-import re
-def note(tid, rid):
-    if tid:
-        have_q.add(tid)
-    m = re.match(r"(.+)-(auto|dp\d+|approve|approve\d+)$", rid or "")
-    if m:
-        have_q.add(m.group(1))
-for r in amq_req:
-    note(r["task_id"], r["request_id"])
+amq.note_request_id(have_q, "req-x", "req-x-auto")
 check("(f) '-auto' 키가 원 task_id 로 인식", True, "req-x" in have_q)
+
+# (f-2) 브리지-only questions["req-x-auto"] (토픽 레코드 없음) → have_q 에 원 task_id 반영
+bridge_only = {"questions": {"req-x-auto": {"num": 1}}}
+check("(f-2) 브리지만 있어도 원 task_id 인식", True,
+      "req-x" in amq.bridge_question_task_ids(bridge_only))
+
+# (f-3) 다른 task 는 오염 안 됨
+check("(f-3) 다른 task 미포함", False, "req-y" in have_q)
 
 # 추가: needs_user=true 는 여전히 적발
 check("needs_user=true 적발", True, amq.judge({"summary": "작업 완료", "needs_user": True})[0])
@@ -81,6 +79,24 @@ check("is_definite_request: 라벨 미통과", False,
       amq.is_definite_request("※ 확인 필요: 연봉 면접 후 결정"))
 check("is_definite_request: 질문 통과", True,
       amq.is_definite_request("이 중 어느 쪽으로 진행할까요?"))
+
+# 리뷰 지적 반영: 필요해요/필요함 종결도 judge·is_definite_request 가 일관되게 인정
+check("필요해요. 적발", True, judged("결정이 필요해요."))
+check("필요함. 적발", True, judged("결정이 필요함."))
+check("is_definite_request: 필요해요. 통과", True, amq.is_definite_request("결정이 필요해요."))
+check("is_definite_request: 필요함. 통과", True, amq.is_definite_request("결정이 필요함."))
+
+# 리뷰 지적 반영: 콜론 라벨 뒤 같은 문장의 후속 요청은 적발
+check("콜론 라벨 뒤 후속 요청 적발", True,
+      judged("확인이 필요합니다: 배포 전에 승인이 필요합니다."))
+
+# 리뷰 지적 반영: needs_user=true 는 좁은 재확인 게이트를 통과해 발행됨(폴백 보존)
+check("should_publish: needs_user=true + 라벨 summary → 발행", True,
+      amq.should_publish({"summary": "※ 확인 필요: 연봉 면접 후 결정", "needs_user": True}))
+check("should_publish: needs_user 없음 + 라벨 summary → 미발행", False,
+      amq.should_publish({"summary": "※ 확인 필요: 연봉 면접 후 결정"}))
+check("should_publish: 확실한 요청 문장 → 발행", True,
+      amq.should_publish({"summary": "이 중 어느 쪽으로 진행할까요?"}))
 
 print()
 if fail:
