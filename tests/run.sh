@@ -41,6 +41,9 @@ assert dw.CONSUME_NEW.endswith("scripts/consume_new.py"), dw.CONSUME_NEW
 print("dispatch_watch root:", dw.ROOT)
 PY
 
+echo "== thread ingest (no broker)"
+python3 tests/test_thread_ingest.py || fail=1
+
 echo "== decision result reply (no broker)"
 KEYRING_BUS_ROOT="$ROOT" python3 tests/decision_result_reply_test.py || fail=1
 

@@ -127,6 +127,8 @@ def load_state() -> dict:
     s.setdefault("seen_messages", [])
     s.setdefault("requests", {})
     s.setdefault("result_offsets", {})
+    s.setdefault("result_threads", {})
+    s.setdefault("thread_parents", {})
     return s
 
 
@@ -1188,6 +1190,95 @@ class Bridge:
         print(f"thread free-text answer {rid}: {text[:60]}", flush=True)
         return True
 
+    def _thread_parent(self, ch: str) -> str | None:
+        """스레드 채널 id → 부모 채널 id. 캐시(state['thread_parents'])를 먼저 본다.
+        스레드가 아니거나 확인 실패면 None.
+        """
+        cache = self.state.setdefault("thread_parents", {})
+        if ch in cache:
+            return cache[ch] or None
+        code, d = api("GET", f"/channels/{ch}")
+        if code != 200 or not isinstance(d, dict):
+            return None
+        parent = d.get("parent_id")
+        # 스레드가 아닌 일반 채널은 parent_id 가 없다 → 캐시하지 않고 None.
+        if parent is None:
+            return None
+        cache[ch] = str(parent)
+        # 캐시 상한(오래된 것 정리)
+        if len(cache) > 500:
+            for k in list(cache)[: len(cache) - 500]:
+                cache.pop(k, None)
+        save_state(self.state)
+        return str(parent)
+
+    def _parent_task_for_thread(self, ch: str) -> str | None:
+        """스레드 id 로 그 스레드가 속한 부모 요청 task_id 를 찾는다.
+
+        1) 결과 스레드 추적(result_threads: task_id -> thread_id)의 역방향
+        2) 요청 원문 메시지에 만든 스레드 → 스레드 id == 원문 메시지 id (Discord 규칙)
+        못 찾으면 None.
+        """
+        for tid, th in (self.state.get("result_threads") or {}).items():
+            if str(th) == str(ch):
+                return tid
+        for tid, meta in (self.state.get("requests") or {}).items():
+            if str(meta.get("message_id")) == str(ch):
+                return tid
+        return None
+
+    def _ingest_thread(self, ch: str, mid: str, text: str) -> bool:
+        """스레드에 이어 쓴 글을 부모 요청의 **후속 지시**로 버스에 올린다.
+
+        부모 task_id 를 못 찾아도 버리지 않는다 — 그 스레드 글 자체를 새 요청으로 올린다.
+        후속 task_id 는 `<부모>-followup-<msg_id>` 라, 결과 회수(_resolve_request)가
+        부모를 찾아 **같은 스레드에** 결과를 다시 답장한다.
+        """
+        text = (text or "").strip()
+        if not text:
+            return False
+        seen = self.state.setdefault("seen_messages", [])
+        if mid in seen:
+            return False
+        parent_task = self._parent_task_for_thread(ch)
+        title, ctx = parse_context(text)
+        title = (title or text.splitlines()[0])[:120]
+        ctx = dict(ctx or {})
+        if parent_task:
+            task_id = f"{parent_task}-followup-{mid}"
+            title = f"↳ 후속: {title}"[:120]
+            ctx["parent_task_id"] = parent_task
+        else:
+            # 스레드는 우리 채널 소속인데 부모 요청을 못 찾았다 — 새 요청으로라도 올린다(유실 방지).
+            task_id = f"req-{mid}"
+            print(f"warn: thread {ch} 의 부모 요청을 못 찾음 — 새 요청 {task_id} 로 발행", flush=True)
+        payload = {
+            "task_id": task_id,
+            "title": title,
+            "goal": text[:4000],
+            "source": "discord-thread",
+            "channel_id": ch,
+            "thread_id": ch,
+            "message_id": mid,
+            "decision_points": [],
+            "context": ctx,
+        }
+        if parent_task:
+            payload["parent_task_id"] = parent_task
+        produce("orchestration.tasks", payload)
+        seen.append(mid)
+        self.state["seen_messages"] = seen[-500:]
+        save_state(self.state)
+        # 스레드 안에 접수 표시(스레드 대화가 이어진다는 신호)
+        api("PUT", f"/channels/{ch}/messages/{mid}/reactions/{quote('👀')}/@me")
+        api("POST", f"/channels/{ch}/messages", {
+            "content": f"접수했습니다. 작업 `{task_id}` 로 버스에 올렸습니다.",
+            "message_reference": {"message_id": mid, "fail_if_not_exists": False},
+            "allowed_mentions": {"parse": []},
+        })
+        print(f"thread follow-up {mid} (thread {ch}) -> task {task_id}", flush=True)
+        return True
+
     def on_message(self, d: dict) -> None:
         author = d.get("author") or {}
         if author.get("bot"):
@@ -1212,6 +1303,22 @@ class Bridge:
         # 2) 부모 채널(q-keyring) 글이면 → 새 작업 요청으로 처리
         if ch == self.state.get("channel_id"):
             self._ingest(ch, mid, text)
+            return
+        # 3) 그 밖의 **스레드** 글 → 부모 요청의 후속 지시로 처리(버리지 않는다).
+        #    (a) 상태의 결과 스레드/요청 원문 추적으로 우리 스레드임이 확정되면 API 없이 바로.
+        if self._parent_task_for_thread(ch):
+            self._ingest_thread(ch, mid, text)
+            return
+        #    (b) 아니면 채널 정보로 스레드인지 확인 — 우리 채널 소속이면 후속으로, 남의 것이면 무시.
+        parent = self._thread_parent(ch)
+        if parent is not None:
+            if str(parent) == str(self.state.get("channel_id")):
+                self._ingest_thread(ch, mid, text)
+            else:
+                print(f"thread msg {mid} in foreign thread {ch} (parent {parent}) — ignored", flush=True)
+            return
+        # 어느 분기에도 안 걸리는 글: 조용히 버리지 말고 로그를 남긴다.
+        print(f"unrouted message {mid} channel {ch} — no handler", flush=True)
 
     def _ingest(self, ch: str, mid: str, text: str) -> bool:
         """메시지 하나를 작업으로 올린다. 이미 본 메시지면 False."""
@@ -1302,6 +1409,22 @@ class Bridge:
                         continue
                     self._handle_thread_reply(tid, m.get("id"), text)
                     break
+        # 3) 결과/작업 스레드: 게이트웨이가 놓친 사용자 후속 글 회수(백업)
+        for th in list((self.state.get("result_threads") or {}).values()):
+            tc, tmsgs = api("GET", f"/channels/{th}/messages?limit=10")
+            if tc != 200 or not isinstance(tmsgs, list):
+                continue
+            for m in reversed(tmsgs):
+                a = m.get("author") or {}
+                if a.get("bot") or str(a.get("id")) != str(USER_ID):
+                    continue
+                mid = m.get("id")
+                text = (m.get("content") or "").strip()
+                if not mid or not text:
+                    continue
+                if mid in (self.state.get("seen_messages") or []):
+                    continue
+                self._ingest_thread(th, mid, text)
 
     # --- main loop
     async def run(self) -> None:
