@@ -162,6 +162,37 @@ reconcile_bin() {
 }
 
 # ---------- 재기동 + 헬스체크 ----------
+# 재기동 레이스 방지용 대기 정책.
+# 레드판다가 내려간 뒤 다시 뜨는 데 몇 초 걸리므로, stop 직후 곧바로 건강검진하면
+# 아직 안 뜬 브로커를 보고 '실패'로 오판한다(2026-12-06 PR#12 배포에서 실제 발생).
+# 그래서 (1) 재기동 뒤 브로커가 뜰 때까지 명시적으로 기다리고, (2) health_check 는
+# 한 번 찍고 끝내지 않고 폴링으로 재확인한다. 진짜 실패(제한 시간 내 안 뜸)만 실패.
+HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-60}"   # 초
+HEALTH_INTERVAL="${HEALTH_INTERVAL:-2}"  # 초
+
+# 조건 명령이 성공할 때까지 최대 HEALTH_TIMEOUT 초 폴링. 성공하면 0, 시간 초과면 1.
+_poll_until() {
+  local desc="$1"; shift
+  local deadline=$(( $(date +%s) + HEALTH_TIMEOUT ))
+  local attempt=0
+  while :; do
+    attempt=$((attempt + 1))
+    if "$@" >/dev/null 2>&1; then
+      log "wait: ${desc} 준비됨 (${attempt}회, ${HEALTH_INTERVAL}s 간격)"
+      return 0
+    fi
+    if (( $(date +%s) >= deadline )); then
+      warn "wait: ${desc} ${HEALTH_TIMEOUT}초 내 준비 안 됨 (${attempt}회 시도)"
+      return 1
+    fi
+    sleep "$HEALTH_INTERVAL"
+  done
+}
+
+_broker_healthy() { timeout 8 rpk cluster health 2>/dev/null | grep -q "Healthy:.*true"; }
+_bridge_alive()   { systemctl is-active --quiet praxis-discord-bridge 2>/dev/null \
+                      || pgrep -f "discord_bridge.py" >/dev/null 2>&1; }
+
 restart_all() {
   local force="${1:-0}"
   export RPK_BROKERS="127.0.0.1:9092"
@@ -180,22 +211,25 @@ restart_all() {
   else
     die "start-all.sh 없음: $TARGET/scripts/start-all.sh"
   fi
+  # start-all.sh 는 start-redpanda.sh 를 부르지만, 그 스크립트가 'healthy' 를 찍는 시점과
+  # 실제 rpk cluster health 가 true 가 되는 시점 사이에 약간의 지연이 있을 수 있다.
+  # health_check 폴링과 별개로, 재기동 직후 브로커 준비를 한 번 더 명시적으로 기다린다.
+  _poll_until "broker" _broker_healthy || true
 }
 
 health_check() {
   local ok=0
   export RPK_BROKERS="127.0.0.1:9092"
 
-  # 1) 브로커 healthy
-  if timeout 8 rpk cluster health 2>/dev/null | grep -q "Healthy:.*true"; then
+  # 1) 브로커 healthy — 폴링 재확인(일시적 미기동을 영구 실패로 오판하지 않는다)
+  if _poll_until "broker healthy" _broker_healthy; then
     log "health: broker healthy ✓"
   else
     warn "health: broker NOT healthy ✗"; ok=1
   fi
 
-  # 2) 브리지 alive (systemd 유닛 또는 프로세스)
-  if systemctl is-active --quiet praxis-discord-bridge 2>/dev/null \
-     || pgrep -f "discord_bridge.py" >/dev/null 2>&1; then
+  # 2) 브리지 alive (systemd 유닛 또는 프로세스) — 폴링 재확인
+  if _poll_until "discord bridge alive" _bridge_alive; then
     log "health: discord bridge alive ✓"
   else
     warn "health: discord bridge DOWN ✗"; ok=1
@@ -223,6 +257,11 @@ health_check() {
 }
 
 # ---------- 모드별 실행 ----------
+# 소스해서 함수 단위로 테스트할 수 있도록, 직접 실행일 때만 본체를 돌린다.
+if [[ "${BASH_SOURCE[0]}" != "${0}" ]]; then
+  return 0 2>/dev/null || exit 0
+fi
+
 preflight
 check_deps
 
