@@ -24,11 +24,11 @@ def check(name, expected, actual):
 
 
 # 종료 어휘
-for s in ["closed", "cancelled", "canceled", "test-closed",
+for s in ["closed", "cancelled", "canceled", "abandoned", "test-closed",
           "answered-in-chat", "answered-in-console", "answered-in-discord-thread"]:
     check(f"closed: {s}", True, is_closed_status(s))
 # 종료가 아님
-for s in ["done", "none", "", None, "running", "queued", "in-progress"]:
+for s in ["done", "dispatched", "none", "", None, "running", "queued", "in-progress"]:
     check(f"not closed: {s!r}", False, is_closed_status(s))
 # done 은 '결과 있어야 함' 표기
 check("done is done_status", True, is_done_status("done"))

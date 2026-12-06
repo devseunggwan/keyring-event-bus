@@ -33,6 +33,9 @@ python3 tests/chat_reaper_test.py || fail=1
 echo "== status_vocab shared vocabulary (pure, no broker)"
 python3 tests/status_vocab_test.py || fail=1
 
+echo "== record_dispatch status-on-dispatch + detection alive (no broker)"
+bash tests/record_dispatch_status_test.sh || fail=1
+
 echo "== path resolution"
 KEYRING_BUS_ROOT="$ROOT" python3 - <<'PY' || fail=1
 import importlib.util, os

@@ -26,7 +26,7 @@ status 분류:
 from __future__ import annotations
 
 # 정확히 일치하는 종료 표기
-CLOSED_EXACT = frozenset({"closed", "cancelled", "canceled"})
+CLOSED_EXACT = frozenset({"closed", "cancelled", "canceled", "abandoned"})
 # 접두 매칭 종료 표기: answered-in-chat / answered-in-console / answered-in-discord-thread …
 # `answered-` 로 넓게 잡아 콘솔의 answered-* 표기를 모두 덮는다.
 CLOSED_PREFIXES = ("answered-",)
@@ -35,6 +35,10 @@ CLOSED_SUFFIXES = ("-closed",)
 
 # '결과가 results 토픽에 있어야 하는' 정상 완료 표기. 종료 어휘가 아니다.
 DONE_STATUS = "done"
+
+# 배분 시점에 기록하는 기본 status. 종료 어휘가 아니므로 '활성'으로 판정된다.
+# record_dispatch.py 가 모든 배분 레코드에 이 값을 남긴다(탐지가 살아있게 하려면 필수).
+DISPATCHED_STATUS = "dispatched"
 
 
 def normalize(status) -> str:
