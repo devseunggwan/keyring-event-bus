@@ -56,6 +56,17 @@
       "timeout": 600,
       "delivery": "console side chat",
       "state_paths": ["KEYRING_HOOK_STATE"]
+    },
+    {
+      "name": "missing-result-watch",
+      "role": "audit",
+      "event": "poll",
+      "description": "Flags a verified dispatch that has not been closed and still has no result in orchestration.results after the grace window, and wakes the console so the owning work chat is told to publish its result.",
+      "impl": "impl.sh",
+      "poll_interval_secs": 60,
+      "timeout": 600,
+      "delivery": "console side chat",
+      "state_paths": ["KEYRING_HOOK_STATE"]
     }
   ]
 }

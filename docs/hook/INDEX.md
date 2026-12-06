@@ -24,8 +24,10 @@ Bring finished work back to the console so nothing is left hanging.
 
 ## audit
 
-Catch cases where a decision was needed but no question was posted.
+Catch cases where a decision was needed but no question was posted, and where a
+verified dispatch never produced a result.
 
 | Hook | Trigger | Spec |
 |------|---------|------|
 | missing-question-watch | poll 60s | [spec](../../hooks/audit/missing-question-watch/spec.md) |
+| missing-result-watch | poll 60s | [spec](../../hooks/audit/missing-result-watch/spec.md) |
