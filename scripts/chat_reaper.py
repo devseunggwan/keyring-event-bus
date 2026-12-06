@@ -158,9 +158,9 @@ def _slim(res: dict) -> dict:
     }
 
 
-def consume_new(offsets: dict) -> list[dict]:
+def consume_new(offsets_path: str) -> list[dict]:
     helper = os.path.join(ROOT, "scripts", "consume_new.py")
-    p = subprocess.run([helper, RESULTS_TOPIC, OFFS, "--max", "200"],
+    p = subprocess.run([helper, RESULTS_TOPIC, offsets_path, "--max", "200"],
                        capture_output=True, env=dict(os.environ, RPK_BROKERS=BROKERS))
     out = []
     for line in (p.stdout.decode() or "").splitlines():
@@ -284,12 +284,14 @@ def classify(results_store: dict, task_to_rec: dict, chat_to_tasks: dict,
         chat_id = disp_rec.get("chat_id") or res.get("chat_id") or ""
 
         if needs_user:
-            held.append({"task_id": tid, "chat_id": chat_id, "status": status,
-                         "reason": "needs_user"})
+            if not is_test(tid):
+                held.append({"task_id": tid, "chat_id": chat_id, "status": status,
+                             "reason": "needs_user"})
             continue
         if status != "done":
-            held.append({"task_id": tid, "chat_id": chat_id, "status": status,
-                         "reason": f"status={status or 'none'}"})
+            if not is_test(tid):
+                held.append({"task_id": tid, "chat_id": chat_id, "status": status,
+                             "reason": f"status={status or 'none'}"})
             continue
         if is_placeholder_chat(chat_id):
             # 지울 채팅이 없다(테스트/플레이스홀더 포함). 정리할 것 없음.
@@ -314,6 +316,24 @@ def classify(results_store: dict, task_to_rec: dict, chat_to_tasks: dict,
     return ready, held
 
 
+def prune_results(results_store: dict, task_to_rec: dict, already_closed: set) -> dict:
+    """이미 정리된(closed) 채팅에만 걸린 결과는 더 이상 판정에 영향을 주지 않으므로 버린다.
+
+    **열려 있는 채팅의 결과는 절대 버리지 않는다** — 크기 상한으로 오래된 결과를 자르면
+    needs_user/활성 근거가 사라져 그 채팅이 ready 로 잘못 넘어갈 수 있다(CodeRabbit Major).
+    열린 채팅 수는 자연히 작으므로, closed 채팅 결과만 정리하면 크기가 유지된다.
+    """
+    keep = {}
+    for tid, res in results_store.items():
+        chat_id = task_to_rec.get(tid, {}).get("chat_id") or res.get("chat_id") or ""
+        if is_placeholder_chat(chat_id):
+            continue  # 지울 채팅이 없는 결과 → 판정에 영향 없음
+        if chat_id in already_closed:
+            continue  # 정리 끝난 채팅 → 근거 보존 불필요
+        keep[tid] = res
+    return keep
+
+
 def main() -> int:
     os.makedirs(STATE, exist_ok=True)
     seen_state = load_json(SEEN, {})
@@ -323,10 +343,16 @@ def main() -> int:
     # 마이그레이션: 영속 store 가 없는 첫 실행이면 오프셋을 0 부터 다시 읽어
     # (results 토픽 retention 안의) 기존 결과를 store 에 채운다. 안 그러면 예전에
     # 소비한 task 가 store 에 없어 "활성 task" 로 오판돼 채팅이 영영 held 로 남는다.
-    if not os.path.exists(SEEN):
-        offs = {}
-    else:
-        offs = load_json(OFFS, {})
+    # consume_new 는 **파일 경로**의 오프셋을 읽으므로, 마이그레이션이면 존재하지 않는
+    # 별도 경로를 넘겨 0 부터 읽게 한다(기존 OFFS 파일을 stale 포인터로 물려주지 않는다).
+    migrating = not os.path.exists(SEEN)
+    read_offsets_path = os.path.join(STATE, "reaper.result_offsets.migrating.json") if migrating else OFFS
+    if migrating:
+        try:
+            os.remove(read_offsets_path)
+        except FileNotFoundError:
+            pass
+    offs = load_json(OFFS, {}) if not migrating else {}
 
     task_to_rec, chat_to_tasks = build_dispatch_index()
     closed_tasks = {tid for tid, r in task_to_rec.items()
@@ -334,11 +360,12 @@ def main() -> int:
     already_closed = closed_chats()
 
     # 새 결과를 영속 store 에 병합한다(같은 task 재발행 시 최신 우선).
+    # 오프셋은 **store 저장 뒤에** 전진시킨다(중간 크래시 시 재읽기로 결과 유실 방지).
     if RESULTS_FILE:
         for tid, res in _read_file_results(RESULTS_FILE).items():
             results_store[tid] = _slim(res)
     else:
-        for rec in consume_new(offs):
+        for rec in consume_new(read_offsets_path):
             part = str(rec.get("partition"))
             nxt = int(rec.get("offset", 0)) + 1
             res = rec.get("parsed") or {}
@@ -346,7 +373,6 @@ def main() -> int:
             if tid:
                 results_store[tid] = _slim(res)
             offs[part] = nxt
-            save_json(OFFS, offs)
 
     ready, held = classify(results_store, task_to_rec, chat_to_tasks,
                            already_closed, closed_tasks)
@@ -383,10 +409,17 @@ def main() -> int:
                 f.write(json.dumps({**r, "ts": datetime.now(KST).isoformat()},
                                    ensure_ascii=False) + "\n")
 
-    # 영속 store 저장(크기 상한; 오래된 것부터 정리).
-    if len(results_store) > 5000:
-        results_store = dict(list(results_store.items())[-5000:])
+    # 영속 store 저장: 닫힌 채팅의 결과만 정리(열린 채팅 근거는 보존). 그 뒤 오프셋 전진.
+    results_store = prune_results(results_store, task_to_rec, already_closed)
     save_json(SEEN, {"results": results_store})
+    if not RESULTS_FILE:
+        save_json(OFFS, offs)
+        if migrating:
+            # 마이그레이션 완료 — 임시 오프셋 파일 정리.
+            try:
+                os.remove(read_offsets_path)
+            except FileNotFoundError:
+                pass
 
     out = {"generated_at": datetime.now(KST).isoformat(), "ready": ready, "held": held}
     save_json(READY, out)

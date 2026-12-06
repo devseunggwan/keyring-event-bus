@@ -156,6 +156,124 @@ results = {"req-J": {"status": "done", "chat_id": CONSOLE}}
 ready, held = run(disp, results)
 check("(j) dispatched 매핑 우선 → chat-J ready", ["chat-J"], ready_chats(ready))
 
+# ================================================================
+# 통합 테스트: 실제 main() 을 파일 모드로 돌려 영속 store·재실행·pruning·마이그레이션·
+# 최종 held veto 를 검증한다(CodeRabbit nitpick 반영). 임시 state 디렉터리에서 실행.
+# ================================================================
+import tempfile
+import subprocess
+
+SCRIPT = os.path.join(ROOT, "scripts", "chat_reaper.py")
+
+
+def run_main(tmp, dispatched, results, closed=None, extra_env=None):
+    """main() 을 파일 모드로 한 번 실행한다. (ready, held, stdout) 반환."""
+    st = os.path.join(tmp, "state")
+    os.makedirs(st, exist_ok=True)
+    disp_p = os.path.join(tmp, "dispatched.jsonl")
+    closed_p = os.path.join(tmp, "chat_closed.jsonl")
+    results_p = os.path.join(tmp, "results.jsonl")
+    with open(disp_p, "w") as f:
+        for r in dispatched:
+            f.write(json.dumps(r) + "\n")
+    with open(closed_p, "w") as f:
+        for r in (closed or []):
+            f.write(json.dumps(r) + "\n")
+    with open(results_p, "w") as f:
+        for tid, res in results.items():
+            f.write(json.dumps({"value": {"task_id": tid, **res}}) + "\n")
+    env = dict(os.environ)
+    env.update({
+        "KEYRING_BUS_ROOT": ROOT,
+        "CHAT_REAPER_STATE_DIR": st,
+        "CHAT_REAPER_DISPATCHED_FILE": disp_p,
+        "CHAT_REAPER_CHAT_CLOSED_FILE": closed_p,
+        "CHAT_REAPER_RESULTS_FILE": results_p,
+    })
+    env.update(extra_env or {})
+    p = subprocess.run([sys.executable, SCRIPT], capture_output=True, env=env, text=True)
+    ready_p = os.path.join(st, "chat_reap_ready.json")
+    out = {}
+    if os.path.exists(ready_p):
+        out = json.load(open(ready_p))
+    return out.get("ready", []), out.get("held", []), p.stdout + p.stderr
+
+
+def _chats(lst):
+    return sorted({x["chat_id"] for x in lst})
+
+
+# 통합 (k): 반복 실행 — 1회차 B 진행중→held, 2회차 B 종료(answered)→ready.
+with tempfile.TemporaryDirectory() as tmp:
+    disp = [
+        {"task_id": "req-A", "chat_id": "chat-K", "verified": True},
+        {"task_id": "req-B", "chat_id": "chat-K", "verified": True},
+    ]
+    # 1회차: A done, B 활성.
+    ready1, held1, _ = run_main(tmp, disp, {"req-A": {"status": "done", "chat_id": "chat-K"}})
+    check("(k-1) 1회차 B 진행중 → held", "active-task:req-B",
+          {h["chat_id"]: h["reason"] for h in held1}.get("chat-K"))
+    # 2회차: B 가 answered-in-chat 로 종료(dispatched 레코드 추가) → A 의 채팅 ready.
+    disp2 = disp + [{"task_id": "req-B", "chat_id": "chat-K", "verified": True,
+                     "status": "answered-in-chat"}]
+    ready2, held2, out2 = run_main(tmp, disp2, {"req-A": {"status": "done", "chat_id": "chat-K"}})
+    check("(k-2) 2회차 B 종료 → chat-K ready", ["chat-K"], _chats(ready2))
+    check("(k-2) 2회차 chat-K held 아님", None,
+          {h["chat_id"]: h["reason"] for h in held2}.get("chat-K"))
+
+# 통합 (l): 최종 held veto — 같은 chat 이 ready 후보와 held 사유를 동시에 가지면 held.
+#   chat-L: req-done(done) + req-fail(status=failed 결과) → held(failed), ready 아님.
+with tempfile.TemporaryDirectory() as tmp:
+    disp = [
+        {"task_id": "req-done", "chat_id": "chat-L", "verified": True},
+        {"task_id": "req-fail", "chat_id": "chat-L", "verified": True},
+    ]
+    res = {
+        "req-done": {"status": "done", "chat_id": "chat-L"},
+        "req-fail": {"status": "failed", "chat_id": "chat-L"},
+    }
+    ready, held, _ = run_main(tmp, disp, res)
+    check("(l) 최종 veto: failed sibling 있으면 ready 아님", [], _chats(ready))
+    check("(l) 최종 veto: chat-L held", "status=failed",
+          {h["chat_id"]: h["reason"] for h in held}.get("chat-L"))
+
+# 통합 (m): 마이그레이션 — SEEN 이 없으면(첫 실행) 결과 파일을 0부터 읽어 store 를 채운다.
+#   이전 결과가 store 에 없어 활성으로 오판되면 안 된다(여기선 results 파일이 결과 우주).
+with tempfile.TemporaryDirectory() as tmp:
+    disp = [{"task_id": "req-M", "chat_id": "chat-M", "verified": True}]
+    ready, held, _ = run_main(tmp, disp, {"req-M": {"status": "done", "chat_id": "chat-M"}})
+    check("(m) 첫 실행에서 결과 인식 → chat-M ready", ["chat-M"], _chats(ready))
+
+# 통합 (n): test 접두 task 가 실패해도 다른 채팅을 held 로 만들지 않는다.
+with tempfile.TemporaryDirectory() as tmp:
+    disp = [
+        {"task_id": "req-N", "chat_id": "chat-N", "verified": True},
+        {"task_id": "test-fail", "chat_id": "chat-N", "verified": True},
+    ]
+    res = {
+        "req-N": {"status": "done", "chat_id": "chat-N"},
+        "test-fail": {"status": "failed", "chat_id": "chat-N"},
+    }
+    ready, held, _ = run_main(tmp, disp, res)
+    check("(n) test 접두 실패 → chat-N ready(held 아님)", ["chat-N"], _chats(ready))
+
+# 통합 (o): pruning — closed 채팅 결과는 store 에서 빠지되 열린 채팅 결과는 남는다.
+with tempfile.TemporaryDirectory() as tmp:
+    disp = [
+        {"task_id": "req-closed", "chat_id": "chat-O-closed", "verified": True},
+        {"task_id": "req-open", "chat_id": "chat-O-open", "verified": True},
+    ]
+    res = {
+        "req-closed": {"status": "done", "chat_id": "chat-O-closed"},
+        "req-open": {"status": "done", "chat_id": "chat-O-open"},
+    }
+    closed = [{"task_id": "req-closed", "chat_id": "chat-O-closed", "status": "closed"}]
+    run_main(tmp, disp, res, closed=closed)
+    seen = json.load(open(os.path.join(tmp, "state", "reaper.results_seen.json")))
+    keys = set(seen.get("results", {}).keys())
+    check("(o) pruning: closed 채팅 결과 제거", False, "req-closed" in keys)
+    check("(o) pruning: 열린 채팅 결과 보존", True, "req-open" in keys)
+
 print("----")
 print(f"pass={passed} fail={failed}")
 if failed:
