@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""결과 누락 적발기(missing_result_scan).
+
+`state/dispatched.jsonl` 에 **verified:true 로 배분 기록됐지만**, 유예 시간(기본 600초)이
+지나도록 `orchestration.results` 에 해당 task_id 결과가 **하나도 없는** 작업을 찾는다.
+
+왜 필요한가: 2026-12-06 사고 — `req-1578908341478891674` 가 dispatched.jsonl 에 verified 로
+기록됐는데 results 토픽에 결과 레코드가 아예 발행되지 않아 원 디스코드 스레드 답장이 누락됐다.
+지금은 "질문 누락"(missing_question_watch)만 잡고 "결과 누락"은 아무도 안 잡았다.
+
+적발 규칙(모두 만족해야 후보):
+  1) dispatched.jsonl 레코드가 `verified: true`
+  2) `status` 가 closed / cancelled 가 아님(아직 끝나지 않은 작업)
+  3) task_id 가 테스트 접두(test-/e2e-/audit-/verify-/smoke-/live-/probe)가 아님
+  4) chat_id 가 placeholder(`(handled-in-console)` 등 괄호로 시작·빈 값)가 아님
+  5) `orchestration.results` 에 그 task_id 결과가 없음(있으면 정상 발행)
+  6) `orchestration.decision_requests` 에 그 task_id 가 없음(결정 대기 중이면 결과가 아니라 질문이 정상)
+  7) dispatched_at 으로부터 유예(MISSING_RESULT_GRACE_SECS, 기본 600초)가 지남
+
+동작:
+- 결과 토픽을 **오프셋 포인터**로 따라가 새 레코드만 읽어 비용을 낮게 유지한다(재시작 생존).
+- 이미 본 task_id 결과는 영속 집합(`state/missing_result_seen.json`)에 쌓아, 회전·재읽기에도
+  중복 판정하지 않는다.
+- 신규 적발만 `state/missing_results.jsonl` 에 append 하고 `state/missing_results.json` 스냅샷을
+  갱신한다(현재 유효 후보 목록). 같은 task 는 한 번만 적발 로그에 남긴다.
+
+자동 재발행은 **하지 않는다** — 결과 본문을 알 수 없으므로 콘솔이 해당 작업 채팅에
+"결과 발행하라"고 지시하는 구조다.
+
+테스트/격리용 환경변수:
+  MISSING_RESULT_DISPATCHED_FILE  dispatched.jsonl 경로(기본 state/dispatched.jsonl)
+  MISSING_RESULT_STATE_DIR        포인터·seen·출력 상태 디렉터리(기본 state/)
+  MISSING_RESULT_RESULTS_FILE     있으면 results 토픽 대신 이 JSONL 파일에서 결과를 읽는다
+  MISSING_RESULT_DECISION_REQUESTS_FILE  있으면 decision_requests 토픽 대신 이 JSONL 에서 읽는다
+  MISSING_RESULT_GRACE_SECS       유예 초(기본 600)
+  MISSING_RESULT_NOW              테스트용 현재시각(epoch 초 또는 ISO). 미지정 시 실제 현재시각
+
+종료코드 0 고정(훅이 매 폴 호출). 후보가 있으면 stdout 에 "MISSING n" 을 낸다.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from datetime import datetime, timezone, timedelta
+
+KST = timezone(timedelta(hours=9))
+
+
+def _bus_root() -> str:
+    env = os.environ.get("KEYRING_BUS_ROOT")
+    if env:
+        return os.path.abspath(os.path.expanduser(env))
+    return os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+
+ROOT = _bus_root()
+SCRIPTS = os.path.join(ROOT, "scripts")
+STATE_DIR = os.environ.get("MISSING_RESULT_STATE_DIR") or os.path.join(ROOT, "state")
+
+DISPATCHED = os.environ.get("MISSING_RESULT_DISPATCHED_FILE") or os.path.join(STATE_DIR, "dispatched.jsonl")
+RESULTS_FILE = os.environ.get("MISSING_RESULT_RESULTS_FILE")  # 있으면 토픽 대신 파일
+DECISIONS_FILE = os.environ.get("MISSING_RESULT_DECISION_REQUESTS_FILE")
+
+OUT_JSON = os.path.join(STATE_DIR, "missing_results.json")
+OUT_LOG = os.path.join(STATE_DIR, "missing_results.jsonl")
+SEEN_STATE = os.path.join(STATE_DIR, "missing_result_seen.json")
+RESULTS_OFFSETS = os.path.join(STATE_DIR, "missing_result.results.offsets.json")
+DECISIONS_OFFSETS = os.path.join(STATE_DIR, "missing_result.decisions.offsets.json")
+
+RESULTS_TOPIC = os.environ.get("MISSING_RESULT_RESULTS_TOPIC", "orchestration.results")
+DECISIONS_TOPIC = os.environ.get("MISSING_RESULT_DECISIONS_TOPIC", "orchestration.decision_requests")
+BROKERS = os.environ.get("RPK_BROKERS", "127.0.0.1:9092")
+
+GRACE_SECS = int(os.environ.get("MISSING_RESULT_GRACE_SECS", "600"))
+# 너무 오래된 배분 기록(과거 정리 안 된 것)까지 소급해 잡으면 첫 실행에 콘솔이 폭주한다.
+# 이 기간을 넘긴 배분은 판정에서 뺀다(기본 24시간).
+MAX_AGE_SECS = int(os.environ.get("MISSING_RESULT_MAX_AGE_SECS", str(24 * 3600)))
+
+# 검증용 접두. `req-` 는 실제 디스코드 요청의 정식 접두라 여기에 넣지 않는다.
+TEST_PREFIX = ("e2e-", "test-", "test_", "audit-", "audit_", "verify", "smoke", "live-", "probe")
+CLOSED_STATUS = ("closed", "cancelled", "canceled")
+# placeholder chat_id(콘솔이 직접 처리했거나 채팅이 없는 작업)
+PLACEHOLDER_PREFIX = ("(",)
+
+
+def is_test(tid: str) -> bool:
+    t = (tid or "").lower()
+    return any(t.startswith(p) for p in TEST_PREFIX)
+
+
+def is_placeholder_chat(chat_id: str) -> bool:
+    c = (chat_id or "").strip()
+    if not c:
+        return True
+    return any(c.startswith(p) for p in PLACEHOLDER_PREFIX)
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def save_json(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
+def parse_ts(s):
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=KST)
+        return dt
+    except Exception:
+        return None
+
+
+def now_dt():
+    raw = os.environ.get("MISSING_RESULT_NOW")
+    if raw:
+        try:
+            return datetime.fromisoformat(raw) if not raw.isdigit() else datetime.fromtimestamp(int(raw), KST)
+        except Exception:
+            pass
+    return datetime.now(KST)
+
+
+def _iter_lines(path):
+    for p in (path + ".1", path):
+        try:
+            with open(p) as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        yield line
+        except FileNotFoundError:
+            continue
+
+
+def load_dispatched():
+    """dispatched.jsonl(+회전본)에서 task_id → 최신 레코드."""
+    recs = {}
+    for line in _iter_lines(DISPATCHED):
+        try:
+            r = json.loads(line)
+        except Exception:
+            continue
+        tid = r.get("task_id")
+        if tid:
+            recs[tid] = r  # 나중 레코드가 이긴다
+    return recs
+
+
+def _result_ids_from_records(records):
+    ids = set()
+    for v in records:
+        if not isinstance(v, dict):
+            continue
+        tid = v.get("task_id") or v.get("request_id") or ""
+        if tid:
+            ids.add(tid)
+    return ids
+
+
+def _read_file_results(path):
+    """JSONL 파일에서 결과 레코드를 읽어 task_id 집합을 만든다(테스트/격리)."""
+    out = set()
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:
+                    continue
+                val = rec.get("value") if isinstance(rec.get("value"), (dict, str)) else rec
+                if isinstance(val, str):
+                    try:
+                        val = json.loads(val)
+                    except Exception:
+                        val = {}
+                out |= _result_ids_from_records([val or {}])
+    except FileNotFoundError:
+        pass
+    return out
+
+
+def _consume_topic_ids(topic, offset_path, seen_ids):
+    """consume_new.py 로 새 레코드만 읽어 task_id 를 seen_ids 에 누적한다(오프셋은 호출자가 지정한 파일)."""
+    helper = os.path.join(SCRIPTS, "consume_new.py")
+    if not os.path.exists(helper):
+        return
+    p = subprocess.run([helper, topic, offset_path, "--max", "500"],
+                       capture_output=True, env=dict(os.environ, RPK_BROKERS=BROKERS))
+    new_ids = []
+    for line in (p.stdout.decode() or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+            val = rec.get("value")
+            val = json.loads(val) if isinstance(val, str) else (val or {})
+        except Exception:
+            continue
+        tid = val.get("task_id") or val.get("request_id") or ""
+        if tid:
+            new_ids.append(tid)
+    seen_ids |= set(new_ids)
+
+
+def main() -> int:
+    os.makedirs(STATE_DIR, exist_ok=True)
+    st = load_json(SEEN_STATE, {})
+    seen_results = set(st.get("result_task_ids", []))
+    seen_decisions = set(st.get("decision_task_ids", []))
+    alerted = set(st.get("alerted", []))
+
+    # 1) 결과 task_id 집합을 모은다(파일 또는 토픽 포인터).
+    if RESULTS_FILE:
+        seen_results |= _read_file_results(RESULTS_FILE)
+    else:
+        _consume_topic_ids(RESULTS_TOPIC, RESULTS_OFFSETS, seen_results)
+
+    # 2) decision_requests 에 올라간 task_id 를 모은다(결정 대기는 결과 누락이 아니다).
+    if DECISIONS_FILE:
+        seen_decisions |= _read_file_results(DECISIONS_FILE)
+    else:
+        _consume_topic_ids(DECISIONS_TOPIC, DECISIONS_OFFSETS, seen_decisions)
+
+    # 3) dispatched 를 훑어 후보를 뽑는다.
+    now = now_dt()
+    dispatched = load_dispatched()
+    missing = []
+    for tid, r in dispatched.items():
+        if r.get("verified") is not True:
+            continue
+        status = (r.get("status") or "").lower()
+        if status in CLOSED_STATUS:
+            continue
+        if is_test(tid):
+            continue
+        if is_placeholder_chat(r.get("chat_id")):
+            continue
+        if tid in seen_results:
+            continue
+        if tid in seen_decisions:
+            continue
+        ts = parse_ts(r.get("dispatched_at") or r.get("ts") or "")
+        if not ts:
+            continue
+        age = (now - ts).total_seconds()
+        if age < GRACE_SECS:
+            continue
+        if age > MAX_AGE_SECS:
+            continue
+        missing.append({
+            "task_id": tid,
+            "chat_id": r.get("chat_id"),
+            "age_secs": int(age),
+            "dispatched_at": r.get("dispatched_at") or r.get("ts"),
+            "reason": "verified dispatch without result",
+        })
+
+    missing.sort(key=lambda x: x["age_secs"], reverse=True)
+
+    # 스냅샷을 먼저 저장(훅이 현재 유효 후보를 읽는다).
+    out = {"generated_at": now.isoformat(), "grace_secs": GRACE_SECS,
+           "missing": missing, "counts": {"dispatched": len(dispatched), "missing": len(missing)}}
+    save_json(OUT_JSON, out)
+
+    # 신규 적발만 로그에 남긴다(같은 task 는 한 번만).
+    new_logged = 0
+    with open(OUT_LOG, "a") as f:
+        for m in missing:
+            if m["task_id"] in alerted:
+                continue
+            f.write(json.dumps({**m, "ts": now.isoformat()}, ensure_ascii=False) + "\n")
+            alerted.add(m["task_id"])
+            new_logged += 1
+
+    # 상태 저장(영속 집합 + 알림 완료 집합). 크기 상한으로 오래된 것은 정리.
+    st = {
+        "result_task_ids": sorted(seen_results)[-5000:],
+        "decision_task_ids": sorted(seen_decisions)[-5000:],
+        "alerted": sorted(alerted)[-5000:],
+    }
+    save_json(SEEN_STATE, st)
+
+    if missing:
+        print(f"MISSING {len(missing)} (new_logged={new_logged})")
+        for m in missing:
+            print(f"  MISSING {m['task_id']} chat={m['chat_id']} age={m['age_secs']}s")
+    else:
+        print(f"missing_result: none (dispatched={len(dispatched)})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

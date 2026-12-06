@@ -134,6 +134,12 @@ queued task is silently lost.
 - **Missing-question audit**: `audit_missing_questions.py` flags results that
   ask for a decision but never posted a decision request. It detects only; it
   does not post a question by itself.
+- **Missing-result audit**: `missing_result_scan.py` + `missing-result-watch`
+  flag a task that was dispatched with `verified: true` and has not been closed,
+  yet has no result in `orchestration.results` after the grace window (default
+  600s). It excludes test prefixes, placeholder `chat_id`s, tasks with a result,
+  and tasks waiting in `orchestration.decision_requests`. It detects only; the
+  console tells the owning work chat to publish its result.
 
 ## Tool-failure discipline
 
