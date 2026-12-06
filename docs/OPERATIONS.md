@@ -221,6 +221,44 @@ queued task is silently lost.
   (2026-12-06: the original 600s grace flagged a legitimately long PR/deploy task
   that was still running — the liveness check fixes that.)
 
+### dispatched.jsonl status 어휘 (single source of truth)
+
+`state/dispatched.jsonl` 의 `status` 는 `scripts/status_vocab.py` 한 곳에서
+정의하고, `missing_result_scan.py`(결과 누락 적발)와 `chat_reaper.py`(채팅 정리),
+`record_dispatch.py`(배분 기록)가 그 모듈을 함께 import 해 판정·기록한다.
+어휘를 각 스크립트에 따로 적지 않는다.
+
+**규약: `dispatched.jsonl` 은 배분 시점에 `status` 를 반드시 남긴다.**
+`record_dispatch.py` 가 배분 레코드에 `status: "dispatched"` 를 쓴다. status 가
+없으면 결과 누락 적발기가 그 레코드를 '미상'으로 보고 적발하지 못해, "status 없이
+사라진 작업"을 놓친다. 콘솔은 뒤에 종료 status(closed/answered-in-* 등)를 한 줄 더
+남겨 닫는다. (마이그레이션 이전의 과거 status-없는 레코드는 백필하지 않고 경고로만
+남긴다 — 추정으로 채우면 거짓 종료가 생긴다.)
+
+판정 순서 (missing_result_scan):
+1. 결과가 `orchestration.results` 에 있음 → 정상(무시).
+2. 결과 없음 + `status` 가 종료 어휘 → 정상 종료(무시).
+3. 결과 없음 + `status` 가 종료가 아님 → 적발.
+
+| status 표기 | 분류 | 판정 |
+|---|---|---|
+| `dispatched` (배분 시 기본값) | 활성 | 유예·생존 판정에 따라 적발(탐지 대상) |
+| `closed` / `cancelled` / `canceled` | 종료 | 결과 없어도 정상 |
+| `test-closed` / `abandoned` 등 `*-closed` 및 `abandoned` | 종료 | 결과 없어도 정상 |
+| `answered-in-chat` / `answered-in-console` / `answered-in-discord-thread` 등 `answered-in-*` | 종료 | 결과 없어도 정상(채팅에서 답하고 끝낸 작업) |
+| `done` | **정상 완료(종료 아님)** | 결과가 results 에 **있어야** 정상. 없으면 결과 누락으로 적발 |
+| `none` / 그 밖의 값 | 활성 | 유예·생존 판정에 따라 적발 |
+| **필드 자체가 없음** | 판정 불가(과거 레코드) | **적발 안 함**, `warnings`(reason=`status-unknown`)에만 기록 |
+
+**같은 task_id 가 여러 줄이면** 마지막 '비어있지 않은' `status` 를 쓴다(초기 배분
+줄엔 status 가 없고, 뒤에 종료 status 를 담은 줄이 붙는다). status 필드가 한 번도
+없던 레코드는 '미상'으로 보아 미종료로 단정하지 않는다 — 실제 데이터의 상당수가
+status 없이 남아 있어, 이걸 미종료로 보면 대량 오탐이 난다(2026-12-06).
+
+**콘솔이 새 종료 표기를 쓰기 시작하면 `scripts/status_vocab.py` 만 갱신한다.**
+(예: `resolved-*`, `handled-*` 같은 새 접두를 쓰게 되면 `CLOSED_PREFIXES` 에 추가.)
+`done` 을 종료 어휘에 넣지 말 것 — `done` 은 결과 발행이 전제다.
+
 ## Tool-failure discipline
 
 A deterministic rejection (policy, permission, schema) does not change on

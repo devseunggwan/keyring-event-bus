@@ -45,11 +45,11 @@ CHAT_CLOSED="$TMP/chat_closed.jsonl"
 # G: verified=false → 제외
 # H: status=closed → 제외
 # I: lookback 초과 → 제외
-# J: verified, 유예 초과, 결과 없음, closed 없음 → unknown-liveness 적발
-# K: verified, 유예 초과, 결과 없음, chat_events 로 closed → 적발
+# J: verified, 유예 초과, 결과 없음, closed 없음, status=none → unknown-liveness 적발
+# K: verified, 유예 초과, 결과 없음, chat_events 로 closed, status=none → 적발
 cat > "$DISP" <<EOF
 {"task_id":"req-A","chat_id":"chat-a","dispatched_at":"$OLD_TS","verified":true}
-{"task_id":"req-B","chat_id":"chat-b","dispatched_at":"$OLD_TS","verified":true}
+{"task_id":"req-B","chat_id":"chat-b","dispatched_at":"$OLD_TS","verified":true,"status":"none"}
 {"task_id":"req-C","chat_id":"chat-c","dispatched_at":"$FRESH_TS","verified":true}
 {"task_id":"test-D","chat_id":"chat-d","dispatched_at":"$OLD_TS","verified":true}
 {"task_id":"req-E","chat_id":"(handled-in-console)","dispatched_at":"$OLD_TS","verified":true}
@@ -57,8 +57,8 @@ cat > "$DISP" <<EOF
 {"task_id":"req-G","chat_id":"chat-g","dispatched_at":"$OLD_TS","verified":false}
 {"task_id":"req-H","chat_id":"chat-h","dispatched_at":"$OLD_TS","verified":true,"status":"closed"}
 {"task_id":"req-I","chat_id":"chat-i","dispatched_at":"$ANCIENT_TS","verified":true}
-{"task_id":"req-J","chat_id":"chat-j","dispatched_at":"$OLD_TS","verified":true}
-{"task_id":"req-K","chat_id":"chat-k","dispatched_at":"$OLD_TS","verified":true}
+{"task_id":"req-J","chat_id":"chat-j","dispatched_at":"$OLD_TS","verified":true,"status":"none"}
+{"task_id":"req-K","chat_id":"chat-k","dispatched_at":"$OLD_TS","verified":true,"status":"none"}
 EOF
 printf '%s\n' '{"value":{"task_id":"req-A","summary":"done"}}' > "$RESULTS"
 printf '%s\n' '{"value":{"task_id":"req-F","title":"결정 필요"}}' > "$DECISIONS"
@@ -144,6 +144,71 @@ mkdir -p "$TMP/s2"
 OUT3=$(run_scan "$TMP/s2")
 check "req-MID(20분, 유예 이내) → 제외" "no" \
   "$(ids_of "$OUT3" | grep -qx 'req-MID' && echo yes || echo no)"
+
+# --- status 어휘 공유 회귀 (a)~(e): 콘솔 종료 표기를 결과 누락으로 오탐하지 않는지 ---
+# (a) answered-in-chat + 결과 없음 → 무시
+# (b) test-closed       + 결과 없음 → 무시
+# (c) none              + 결과 없음 + 채팅 closed → 적발
+# (d) done              + 결과 있음 → 무시
+# (e) done              + 결과 없음 → 적발
+DISP_V="$TMP/dispatched_vocab.jsonl"
+RESULTS_V="$TMP/results_vocab.jsonl"
+DECISIONS_V="$TMP/decisions_vocab.jsonl"
+CHAT_EVENTS_V="$TMP/chat_events_vocab.jsonl"
+CHAT_CLOSED_V="$TMP/chat_closed_vocab.jsonl"
+: > "$DECISIONS_V"; : > "$CHAT_EVENTS_V"; : > "$CHAT_CLOSED_V"
+cat > "$DISP_V" <<EOF
+{"task_id":"req-VAC","chat_id":"chat-vac","dispatched_at":"$OLD_TS","verified":true,"status":"answered-in-chat"}
+{"task_id":"req-VTC","chat_id":"chat-vtc","dispatched_at":"$OLD_TS","verified":true,"status":"test-closed"}
+{"task_id":"req-VNC","chat_id":"chat-vnc","dispatched_at":"$OLD_TS","verified":true,"status":"none"}
+{"task_id":"req-VDR","chat_id":"chat-vdr","dispatched_at":"$OLD_TS","verified":true,"status":"done"}
+{"task_id":"req-VDN","chat_id":"chat-vdn","dispatched_at":"$OLD_TS","verified":true,"status":"done"}
+{"task_id":"req-VMS1","chat_id":"chat-vms1","dispatched_at":"$OLD_TS","verified":true}
+{"task_id":"req-VMS1","chat_id":"chat-vms1","dispatched_at":"$OLD_TS","verified":true,"status":"answered-in-chat"}
+{"task_id":"req-VABS","chat_id":"chat-vabs","dispatched_at":"$OLD_TS","verified":true}
+EOF
+# (d) done + 결과 있음
+printf '%s\n' '{"value":{"task_id":"req-VDR","summary":"done result"}}' > "$RESULTS_V"
+# (c) none(명시) + 채팅 closed
+printf '%s\n' '{"task_id":"req-VNC","chat_id":"chat-vnc","status":"closed"}' > "$CHAT_CLOSED_V"
+# VABS: status 전무 + 채팅 closed → 경고만(적발 아님)
+printf '%s\n' '{"task_id":"req-VABS","chat_id":"chat-vabs","status":"closed"}' >> "$CHAT_CLOSED_V"
+
+run_scan_v() { # state_dir
+  local sd="$1"
+  env KEYRING_BUS_ROOT="$ROOT" MISSING_RESULT_STATE_DIR="$sd" \
+    MISSING_RESULT_DISPATCHED_FILE="$DISP_V" \
+    MISSING_RESULT_RESULTS_FILE="$RESULTS_V" \
+    MISSING_RESULT_DECISION_REQUESTS_FILE="$DECISIONS_V" \
+    MISSING_RESULT_CHAT_EVENTS_FILE="$CHAT_EVENTS_V" \
+    MISSING_RESULT_CHAT_CLOSED_FILE="$CHAT_CLOSED_V" \
+    MISSING_RESULT_ALERTS_FILE="$sd/missing_results.seen" \
+    MISSING_RESULT_GRACE_SECS="$GRACE" MISSING_RESULT_REALERT_SECS="$REALERT" \
+    MISSING_RESULT_NOW="$NOW_ISO" \
+    python3 "$SCAN"
+}
+mkdir -p "$TMP/sv"
+OUT_V=$(run_scan_v "$TMP/sv")
+IDS_V=$(ids_of "$OUT_V")
+check "(a) answered-in-chat + 결과 없음 → 무시" "no" \
+  "$(printf '%s' "$IDS_V" | grep -qx 'req-VAC' && echo yes || echo no)"
+check "(b) test-closed + 결과 없음 → 무시" "no" \
+  "$(printf '%s' "$IDS_V" | grep -qx 'req-VTC' && echo yes || echo no)"
+check "(c) none + 결과 없음 + 채팅 closed → 적발" "yes" \
+  "$(printf '%s' "$IDS_V" | grep -qx 'req-VNC' && echo yes || echo no)"
+check "(d) done + 결과 있음 → 무시" "no" \
+  "$(printf '%s' "$IDS_V" | grep -qx 'req-VDR' && echo yes || echo no)"
+check "(e) done + 결과 없음 → 적발" "yes" \
+  "$(printf '%s' "$IDS_V" | grep -qx 'req-VDN' && echo yes || echo no)"
+# (f) 같은 task_id 두 줄(첫 줄 status 없음, 둘째 줄 answered-in-chat) → 마지막 status 채택 → 무시
+check "(f) 다중 레코드: 첫 줄 status없음 + 둘째 answered-in-chat → 무시" "no" \
+  "$(printf '%s' "$IDS_V" | grep -qx 'req-VMS1' && echo yes || echo no)"
+# (g) status 필드 전무 + 채팅 closed → 적발하지 않고 warnings 에만
+check "(g) status 전무 + closed → 적발 안 함" "no" \
+  "$(printf '%s' "$IDS_V" | grep -qx 'req-VABS' && echo yes || echo no)"
+WARN_IDS=$(jq -r '[.warnings[].task_id]|join(",")' "$TMP/sv/missing_results.json" 2>/dev/null)
+check "(g) status 전무 → warnings 에 기록" "yes" \
+  "$(printf '%s' "$WARN_IDS" | grep -q 'req-VABS' && echo yes || echo no)"
 
 echo "----"
 echo "pass=$pass fail=$fail"

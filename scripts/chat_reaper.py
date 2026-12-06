@@ -30,7 +30,9 @@ B(grilling 지시, 결과 없음). reaper 가 ready 로 올렸고 훅이 보류�
   · needs_user:true 필드가 있으면 보류(사용자 답 대기).
   · chat_id 가 없거나 placeholder(e2e-no-chat, (handled-in-console) 등)면 제외.
   · 보호 채팅(고정 콘솔, Main chat)은 절대 제외.
-  · 이미 chat_closed.jsonl 에 있거나 dispatched.jsonl 에 status=closed 로 기록됐으면 제외.
+  · 이미 chat_closed.jsonl 에 있거나 dispatched.jsonl 에 종료 status(closed·
+    cancelled·abandoned·answered-in-*·*-closed, scripts/status_vocab.py 공유)로
+    기록됐으면 제외.
   · E2E/test 접두 task 는 실제 작업이 아니므로 **정리 대상에 포함**(먼저 치운다).
     단, test 접두 task 는 **다른 채팅을 held 로 만들지 않는다**(오탐 방지).
   · chat_id 해석은 **dispatched.jsonl 매핑을 우선**하고, 없을 때만 결과의 chat_id 를 쓴다.
@@ -60,6 +62,10 @@ import subprocess
 import sys
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
+
+# 종료 status 어휘는 missing_result_scan.py 와 공유한다(scripts/status_vocab.py 단일 출처).
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from status_vocab import is_closed_status  # noqa: E402
 
 
 def _bus_root() -> str:
@@ -97,8 +103,9 @@ TEST_PREFIX = ("e2e-", "test-", "test_", "audit-", "audit_", "verify", "smoke", 
 #  · test-closed   : 테스트 요청 종료
 #  · abandoned     : 브리프 전달 실패로 정리
 #  · answered-*    : 콘솔/채팅/스레드에서 직접 답변해 종료(결과를 results 로 안 낸다)
-TERMINAL_STATUS_EXACT = {"closed", "cancelled", "canceled", "test-closed", "abandoned"}
-TERMINAL_STATUS_PREFIX = ("answered-",)
+# 어휘는 scripts/status_vocab.py 에서 공유한다(단일 출처). 여기서 다시 정의하지 않는다.
+def is_terminal_status(status) -> bool:
+    return is_closed_status(status)
 
 
 def is_test(tid: str) -> bool:
@@ -111,13 +118,6 @@ def is_placeholder_chat(chat_id: str) -> bool:
     if not c:
         return True
     return c in NO_CHAT or c.startswith("(")
-
-
-def is_terminal_status(status) -> bool:
-    s = (status or "").strip().lower()
-    if not s:
-        return False
-    return s in TERMINAL_STATUS_EXACT or any(s.startswith(p) for p in TERMINAL_STATUS_PREFIX)
 
 
 def load_json(path, default):

@@ -15,8 +15,10 @@ dispatched.jsonl 에 쓰지 않고 exit 3 으로 거부한다. 콘솔은 chat_se
   {"recorded": false, "reason": "unverified"} 를 stdout 으로 내고 exit 3.
 
 성공 시:
-  dispatched.jsonl 에 {task_id, chat_id, lane, dispatched_at, verified:true} 한 줄 append,
-  orchestration.chat_events 에 dispatched 이벤트 발행, exit 0.
+  dispatched.jsonl 에 {task_id, chat_id, lane, dispatched_at, verified:true, status:"dispatched"}
+  한 줄 append, orchestration.chat_events 에 dispatched 이벤트 발행, exit 0.
+  **status 는 배분 시점에 반드시 남긴다** — 없으면 결과 누락 적발기가 '미상'으로 보고
+  적발하지 못한다. 콘솔은 뒤에 종료 status(closed/answered-in-* 등)를 한 줄 더 남긴다.
 """
 from __future__ import annotations
 
@@ -26,6 +28,10 @@ from pathlib import Path
 import subprocess
 import sys
 from datetime import datetime, timezone, timedelta
+
+# 종료 status 어휘는 scan·reaper 와 공유한다(scripts/status_vocab.py 단일 출처).
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from status_vocab import is_closed_status, DISPATCHED_STATUS  # noqa: E402
 
 
 def _bus_root() -> str:
@@ -65,7 +71,7 @@ def already_dispatched(task_id: str, chat_id: str) -> bool:
                 except Exception:
                     continue
                 if r.get("task_id") == task_id and r.get("chat_id") == chat_id \
-                        and r.get("status") != "closed":
+                        and not is_closed_status(r.get("status")):
                     return True
     except FileNotFoundError:
         pass
@@ -136,6 +142,9 @@ def main() -> int:
         "chat_id": chat_id,
         "dispatched_at": datetime.now(KST).isoformat(),
         "verified": True,
+        # 배분 시점 status 를 **반드시** 남긴다. 이게 없으면 결과 누락 적발기가
+        # '미상'으로 보고 적발하지 못한다(2026-12-06). 종료 어휘가 아니므로 활성이다.
+        "status": DISPATCHED_STATUS,
     }
     if lane:
         entry["lane"] = lane
