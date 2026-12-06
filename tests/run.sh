@@ -18,6 +18,9 @@ done < <(find scripts hooks tests -type f -name '*.sh')
 echo "== python compile"
 python3 -m py_compile scripts/*.py || fail=1
 
+echo "== decision lifecycle (pure, no broker)"
+python3 tests/decision_lifecycle_test.py || fail=1
+
 echo "== missing_result_scan regression (file inputs, no broker)"
 bash tests/missing_result_scan_test.sh || fail=1
 
