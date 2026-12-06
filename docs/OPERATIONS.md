@@ -184,11 +184,21 @@ queued task is silently lost.
   decision_overdue.jsonl` keeps the audit trail; a dead thread is expired, not
   re-alerted.
 - **Missing-result audit**: `missing_result_scan.py` + `missing-result-watch`
-  flag a task that was dispatched with `verified: true` and has not been closed,
-  yet has no result in `orchestration.results` after the grace window (default
-  600s). It excludes test prefixes, placeholder `chat_id`s, tasks with a result,
-  and tasks waiting in `orchestration.decision_requests`. It detects only; the
-  console tells the owning work chat to publish its result.
+  flag a task that was dispatched with `verified: true` and has no result in
+  `orchestration.results`, judged by **chat liveness** so a still-running task is
+  not a false positive:
+  - a `closed`/`abandoned` record for the chat (in `orchestration.chat_events` or
+    `state/chat_closed.jsonl`) → flagged, `reason = no-result-after-close`;
+  - no close record and within the grace window (default 45 min) → in progress,
+    excluded;
+  - no close record and past the grace window → flagged, `reason =
+    unknown-liveness` (the console confirms whether the chat is still alive).
+  It excludes test prefixes, placeholder `chat_id`s, tasks with a result, tasks
+  waiting in `orchestration.decision_requests`, and dispatches older than 24h. The
+  same `task_id` re-alerts at most once per 30 min (`state/missing_results.seen`).
+  It detects only; the console tells the owning work chat to publish its result.
+  (2026-12-06: the original 600s grace flagged a legitimately long PR/deploy task
+  that was still running — the liveness check fixes that.)
 
 ## Tool-failure discipline
 
