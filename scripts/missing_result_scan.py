@@ -13,7 +13,9 @@
 
 적발 규칙(모두 만족해야 후보):
   1) dispatched.jsonl 레코드가 `verified: true`
-  2) `status` 가 closed / cancelled 가 아님(아직 끝나지 않은 작업)
+  2) `status` 가 종료 어휘가 아님(아직 끝나지 않은 작업). 종료 어휘는
+     scripts/status_vocab.py 에서 공유한다(closed·cancelled·canceled·
+     answered-in-*·*-closed). `done` 은 종료가 아니라 '결과 있음' 판정 대상이다.
   3) task_id 가 테스트 접두(test-/e2e-/audit-/verify-/smoke-/live-/probe)가 아님
   4) chat_id 가 placeholder(`(handled-in-console)` 등 괄호로 시작·빈 값)가 아님
   5) `orchestration.results` 에 그 task_id 결과가 없음(있으면 정상 발행)
@@ -107,7 +109,11 @@ MAX_AGE_SECS = int(os.environ.get("MISSING_RESULT_MAX_AGE_SECS", str(24 * 3600))
 
 # 검증용 접두. `req-` 는 실제 디스코드 요청의 정식 접두라 여기에 넣지 않는다.
 TEST_PREFIX = ("e2e-", "test-", "test_", "audit-", "audit_", "verify", "smoke", "live-", "probe")
-CLOSED_STATUS = ("closed", "cancelled", "canceled")
+
+# 종료 status 어휘는 chat_reaper.py 와 공유한다(scripts/status_vocab.py 단일 출처).
+# 콘솔이 새 종료 표기를 쓰면 그 파일만 고치면 된다. 여기에 어휘를 다시 적지 않는다.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from status_vocab import is_closed_status  # noqa: E402
 # placeholder chat_id(콘솔이 직접 처리했거나 채팅이 없는 작업)
 PLACEHOLDER_PREFIX = ("(",)
 
@@ -354,16 +360,23 @@ def main() -> int:
     for tid, r in dispatched.items():
         if r.get("verified") is not True:
             continue
-        status = (r.get("status") or "").lower()
-        if status in CLOSED_STATUS:
-            continue
         if is_test(tid):
             continue
         chat_id = r.get("chat_id")
         if is_placeholder_chat(chat_id):
             continue
+
+        # 판정 순서(명확히):
+        #   1) 결과가 results 에 있음 → 정상(무시).
+        #   2) 결과 없음 + status 가 종료 어휘(closed·answered-in-*·*-closed) → 정상 종료(무시).
+        #   3) 결과 없음 + status 가 종료가 아님 → 적발(아래 liveness 판정으로).
+        # `done` 은 종료 어휘가 아니라 여기서 걸리지 않는다 → 결과 없으면 적발된다.
         if tid in seen_results:
             continue
+        status = r.get("status")
+        if is_closed_status(status):
+            continue
+        # 결정 대기 중이면 결과 대신 질문이 정상이다(누락 아님).
         if tid in seen_decisions:
             continue
         ts = parse_ts(r.get("dispatched_at") or r.get("ts") or "")

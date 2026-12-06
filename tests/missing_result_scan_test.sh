@@ -145,6 +145,57 @@ OUT3=$(run_scan "$TMP/s2")
 check "req-MID(20분, 유예 이내) → 제외" "no" \
   "$(ids_of "$OUT3" | grep -qx 'req-MID' && echo yes || echo no)"
 
+# --- status 어휘 공유 회귀 (a)~(e): 콘솔 종료 표기를 결과 누락으로 오탐하지 않는지 ---
+# (a) answered-in-chat + 결과 없음 → 무시
+# (b) test-closed       + 결과 없음 → 무시
+# (c) none              + 결과 없음 + 채팅 closed → 적발
+# (d) done              + 결과 있음 → 무시
+# (e) done              + 결과 없음 → 적발
+DISP_V="$TMP/dispatched_vocab.jsonl"
+RESULTS_V="$TMP/results_vocab.jsonl"
+DECISIONS_V="$TMP/decisions_vocab.jsonl"
+CHAT_EVENTS_V="$TMP/chat_events_vocab.jsonl"
+CHAT_CLOSED_V="$TMP/chat_closed_vocab.jsonl"
+: > "$DECISIONS_V"; : > "$CHAT_EVENTS_V"; : > "$CHAT_CLOSED_V"
+cat > "$DISP_V" <<EOF
+{"task_id":"req-VAC","chat_id":"chat-vac","dispatched_at":"$OLD_TS","verified":true,"status":"answered-in-chat"}
+{"task_id":"req-VTC","chat_id":"chat-vtc","dispatched_at":"$OLD_TS","verified":true,"status":"test-closed"}
+{"task_id":"req-VNC","chat_id":"chat-vnc","dispatched_at":"$OLD_TS","verified":true}
+{"task_id":"req-VDR","chat_id":"chat-vdr","dispatched_at":"$OLD_TS","verified":true,"status":"done"}
+{"task_id":"req-VDN","chat_id":"chat-vdn","dispatched_at":"$OLD_TS","verified":true,"status":"done"}
+EOF
+# (d) done + 결과 있음
+printf '%s\n' '{"value":{"task_id":"req-VDR","summary":"done result"}}' > "$RESULTS_V"
+# (c) none + 채팅 closed
+printf '%s\n' '{"task_id":"req-VNC","chat_id":"chat-vnc","status":"closed"}' > "$CHAT_CLOSED_V"
+
+run_scan_v() { # state_dir
+  local sd="$1"
+  env KEYRING_BUS_ROOT="$ROOT" MISSING_RESULT_STATE_DIR="$sd" \
+    MISSING_RESULT_DISPATCHED_FILE="$DISP_V" \
+    MISSING_RESULT_RESULTS_FILE="$RESULTS_V" \
+    MISSING_RESULT_DECISION_REQUESTS_FILE="$DECISIONS_V" \
+    MISSING_RESULT_CHAT_EVENTS_FILE="$CHAT_EVENTS_V" \
+    MISSING_RESULT_CHAT_CLOSED_FILE="$CHAT_CLOSED_V" \
+    MISSING_RESULT_ALERTS_FILE="$sd/missing_results.seen" \
+    MISSING_RESULT_GRACE_SECS="$GRACE" MISSING_RESULT_REALERT_SECS="$REALERT" \
+    MISSING_RESULT_NOW="$NOW_ISO" \
+    python3 "$SCAN"
+}
+mkdir -p "$TMP/sv"
+OUT_V=$(run_scan_v "$TMP/sv")
+IDS_V=$(ids_of "$OUT_V")
+check "(a) answered-in-chat + 결과 없음 → 무시" "no" \
+  "$(printf '%s' "$IDS_V" | grep -qx 'req-VAC' && echo yes || echo no)"
+check "(b) test-closed + 결과 없음 → 무시" "no" \
+  "$(printf '%s' "$IDS_V" | grep -qx 'req-VTC' && echo yes || echo no)"
+check "(c) none + 결과 없음 + 채팅 closed → 적발" "yes" \
+  "$(printf '%s' "$IDS_V" | grep -qx 'req-VNC' && echo yes || echo no)"
+check "(d) done + 결과 있음 → 무시" "no" \
+  "$(printf '%s' "$IDS_V" | grep -qx 'req-VDR' && echo yes || echo no)"
+check "(e) done + 결과 없음 → 적발" "yes" \
+  "$(printf '%s' "$IDS_V" | grep -qx 'req-VDN' && echo yes || echo no)"
+
 echo "----"
 echo "pass=$pass fail=$fail"
 [[ "$fail" -eq 0 ]] && echo "MISSING_RESULT_OK" || { echo "MISSING_RESULT_FAILED"; exit 1; }

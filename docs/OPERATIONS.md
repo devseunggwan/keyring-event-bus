@@ -221,6 +221,29 @@ queued task is silently lost.
   (2026-12-06: the original 600s grace flagged a legitimately long PR/deploy task
   that was still running — the liveness check fixes that.)
 
+### dispatched.jsonl status 어휘 (single source of truth)
+
+`state/dispatched.jsonl` 의 `status` 는 `scripts/status_vocab.py` 한 곳에서
+정의하고, `missing_result_scan.py`(결과 누락 적발)와 `chat_reaper.py`(채팅 정리)가
+그 모듈을 함께 import 해 판정한다. 어휘를 각 스크립트에 따로 적지 않는다.
+
+판정 순서 (missing_result_scan):
+1. 결과가 `orchestration.results` 에 있음 → 정상(무시).
+2. 결과 없음 + `status` 가 종료 어휘 → 정상 종료(무시).
+3. 결과 없음 + `status` 가 종료가 아님 → 적발.
+
+| status 표기 | 분류 | 판정 |
+|---|---|---|
+| `closed` / `cancelled` / `canceled` | 종료 | 결과 없어도 정상 |
+| `test-closed` 등 `*-closed` | 종료 | 결과 없어도 정상 |
+| `answered-in-chat` / `answered-in-console` / `answered-in-discord-thread` 등 `answered-in-*` | 종료 | 결과 없어도 정상(채팅에서 답하고 끝낸 작업) |
+| `done` | **정상 완료(종료 아님)** | 결과가 results 에 **있어야** 정상. 없으면 결과 누락으로 적발 |
+| `none` / 빈 값 / 그 밖 | 진행 중 | 유예·생존 판정에 따라 적발 |
+
+**콘솔이 새 종료 표기를 쓰기 시작하면 `scripts/status_vocab.py` 만 갱신한다.**
+(예: `resolved-*`, `handled-*` 같은 새 접두를 쓰게 되면 `CLOSED_PREFIXES` 에 추가.)
+`done` 을 종료 어휘에 넣지 말 것 — `done` 은 결과 발행이 전제다.
+
 ## Tool-failure discipline
 
 A deterministic rejection (policy, permission, schema) does not change on
