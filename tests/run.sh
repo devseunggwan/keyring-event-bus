@@ -27,6 +27,9 @@ python3 tests/persona_brief_test.py || fail=1
 echo "== missing_result_scan regression (file inputs, no broker)"
 bash tests/missing_result_scan_test.sh || fail=1
 
+echo "== chat_reaper regression (file inputs, no broker)"
+python3 tests/chat_reaper_test.py || fail=1
+
 echo "== path resolution"
 KEYRING_BUS_ROOT="$ROOT" python3 - <<'PY' || fail=1
 import importlib.util, os

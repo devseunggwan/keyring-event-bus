@@ -171,6 +171,27 @@ queued task is silently lost.
   flag a chat with a `created` event but no `dispatched` event within the grace
   window (default 180s). The console confirms, deletes it, and emits
   `chat-abandoned`.
+- **Chat reaping (deletion safety)**: `chat_reaper.py` decides which side chats
+  are safe to delete after their work publishes a result. It judges **per chat,
+  not per result-task**, from three sources together: `orchestration.results`
+  (a task with a result is finished), `state/dispatched.jsonl` (the
+  chat↔task mapping) and `state/chat_closed.jsonl` (already-deleted chats).
+  - A chat goes `ready` **only when every task bound to it has finished** —
+    finished meaning it has a result in `orchestration.results` **or** a terminal
+    `status` in `dispatched.jsonl` (`closed`/`cancelled`/`test-closed`/
+    `abandoned`/`answered-*`).
+  - **One chat can carry several tasks** (a follow-up instruction on the same
+    topic). If even one of them is still running — dispatched but with no result
+    and no terminal status — the chat is **held**, not deleted. The hold reason
+    names the culprit: `active-task:<task_id>`.
+  - `chat_id` is resolved from the `dispatched.jsonl` mapping first, and only
+    falls back to the result's own `chat_id`. (Reading the result's `chat_id`
+    first used to hold the protected console chat by mistake — same root cause:
+    the reaper looked at chat↔task through only one source.)
+  - Test prefixes (`test-`/`e2e-`/…) and placeholder `chat_id`s never make
+    another chat held. `test-` chats are still cleaned up themselves.
+  - This is the deletion-safety counterpart of the missing-result audit: both
+    now read liveness from the same three sources.
 - **No duplicate result wake-ups**: the results hook skips `task_id`s already
   closed in `state/dispatched.jsonl`. A follow-up result (`req-A-fix`) is matched
   to its parent request by longest prefix.
