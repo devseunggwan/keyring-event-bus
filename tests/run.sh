@@ -44,6 +44,12 @@ assert dw.CONSUME_NEW.endswith("scripts/consume_new.py"), dw.CONSUME_NEW
 print("dispatch_watch root:", dw.ROOT)
 PY
 
+echo "== thread ingest (no broker)"
+python3 tests/test_thread_ingest.py || fail=1
+
+echo "== decision result reply (no broker)"
+KEYRING_BUS_ROOT="$ROOT" python3 tests/decision_result_reply_test.py || fail=1
+
 echo "== dispatch_watch e2e (skipped if broker down)"
 # Use the same broker for the health gate and the e2e test (#19).
 export RPK_BROKERS="${RPK_BROKERS:-127.0.0.1:9092}"
@@ -52,6 +58,12 @@ if timeout 5 rpk cluster health 2>/dev/null | grep -q "Healthy:.*true"; then
 else
   echo "broker down — skipping e2e"
 fi
+
+echo "== cron_task e2e (dry-run always; live publish if broker up)"
+bash tests/cron_task_e2e.sh || fail=1
+
+echo "== deploy health poll (no broker)"
+bash tests/deploy_health_poll_test.sh || fail=1
 
 if [[ "$fail" -ne 0 ]]; then
   echo "FAILED"

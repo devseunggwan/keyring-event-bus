@@ -64,6 +64,11 @@ scripts/check_manifest.py     # manifest/schema/skills/hook invariants
 tests/run.sh                  # manifest check + shell syntax + python compile
 ```
 
+`scripts/cron_task.py` lets a scheduled job put a task on the bus instead of
+waking the console directly (`router.sh cron-task`). Do **not** use it for the
+infrastructure recovery cron — if the bus is down, a bus task has no processor.
+See `docs/OPERATIONS.md` (cron → bus glue) and `docs/cron-task-example.md`.
+
 ## Security
 
 - The bot token is read from a file into the environment only. It never appears
