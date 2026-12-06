@@ -16,6 +16,9 @@
   2) `status` 가 종료 어휘가 아님(아직 끝나지 않은 작업). 종료 어휘는
      scripts/status_vocab.py 에서 공유한다(closed·cancelled·canceled·
      answered-in-*·*-closed). `done` 은 종료가 아니라 '결과 있음' 판정 대상이다.
+     같은 task_id 가 여러 줄이면 **마지막 '비어있지 않은' status** 를 쓴다.
+     status 필드가 한 번도 없던 레코드는 'status 미상'으로 보고 적발하지 않고
+     `warnings` 에만 남긴다(미종료로 단정하면 오탐 — 2026-12-06).
   3) task_id 가 테스트 접두(test-/e2e-/audit-/verify-/smoke-/live-/probe)가 아님
   4) chat_id 가 placeholder(`(handled-in-console)` 등 괄호로 시작·빈 값)가 아님
   5) `orchestration.results` 에 그 task_id 결과가 없음(있으면 정상 발행)
@@ -181,17 +184,38 @@ def _iter_lines(path):
 
 
 def load_dispatched():
-    """dispatched.jsonl(+회전본)에서 task_id → 최신 레코드."""
-    recs = {}
+    """dispatched.jsonl(+회전본)에서 task_id → 병합 레코드.
+
+    같은 task_id 가 여러 줄일 수 있다(초기 배분 기록은 status 가 없고, 뒤에
+    종료 status 를 담은 줄이 추가된다). 필드는 나중 줄이 이기되, **status 는
+    마지막 '비어있지 않은' 값**을 채택한다. status 가 한 번도 없었으면 None 으로
+    두고 `_status_seen=False` 로 표시해, 판정 로직이 '미종료'로 단정하지 않게 한다.
+    """
+    merged = {}
     for line in _iter_lines(DISPATCHED):
         try:
             r = json.loads(line)
         except Exception:
             continue
         tid = r.get("task_id")
-        if tid:
-            recs[tid] = r  # 나중 레코드가 이긴다
-    return recs
+        if not tid:
+            continue
+        cur = merged.get(tid)
+        if cur is None:
+            cur = {"_status_seen": False}
+            merged[tid] = cur
+        # 필드 병합: 나중 줄이 이긴다(단 status 는 아래에서 특별 처리).
+        for k, v in r.items():
+            if k == "status":
+                continue
+            cur[k] = v
+        st = r.get("status")
+        if st is not None and str(st).strip() != "":
+            cur["status"] = st
+            cur["_status_seen"] = True
+        # status 가 비어있는 줄이어도 기존에 본 status 는 유지한다.
+        cur.setdefault("status", None)
+    return merged
 
 
 def _result_ids_from_records(records):
@@ -357,6 +381,7 @@ def main() -> int:
     now_epoch = now.timestamp()
     dispatched = load_dispatched()
     missing = []
+    warnings = []
     for tid, r in dispatched.items():
         if r.get("verified") is not True:
             continue
@@ -375,6 +400,19 @@ def main() -> int:
             continue
         status = r.get("status")
         if is_closed_status(status):
+            continue
+        # status 필드가 한 번도 없던 레코드(초기 배분 기록만 있는 경우)는
+        # 종료/진행 여부를 판정할 수 없다. 미종료로 단정해 적발(콘솔 wake)하지 않고
+        # **경고로만** 남긴다(오탐 방지). 콘솔이 나중에 종료 status 를 덧붙이면 종료로 판정된다.
+        if not r.get("_status_seen"):
+            ts0 = parse_ts(r.get("dispatched_at") or r.get("ts") or "")
+            age0 = (now - ts0).total_seconds() if ts0 else None
+            warnings.append({
+                "task_id": tid,
+                "chat_id": chat_id,
+                "age_secs": int(age0) if age0 is not None else None,
+                "reason": "status-unknown",
+            })
             continue
         # 결정 대기 중이면 결과 대신 질문이 정상이다(누락 아님).
         if tid in seen_decisions:
@@ -411,9 +449,12 @@ def main() -> int:
     missing.sort(key=lambda x: x["age_secs"], reverse=True)
 
     # 스냅샷을 먼저 저장(훅이 현재 유효 후보를 읽는다).
+    # warnings 는 'status 미상'으로 적발하지 않은 참고 목록이다(콘솔 wake 대상 아님).
     out = {"generated_at": now.isoformat(), "grace_secs": GRACE_SECS,
            "realert_secs": REALERT_SECS,
-           "missing": missing, "counts": {"dispatched": len(dispatched), "missing": len(missing)}}
+           "missing": missing, "warnings": warnings,
+           "counts": {"dispatched": len(dispatched), "missing": len(missing),
+                      "warnings": len(warnings)}}
     save_json(OUT_JSON, out)
 
     # 스로틀: task_id 별 마지막 알림 시각에서 REALERT_SECS 가 지난 것만 새 줄로 남긴다.
@@ -455,6 +496,8 @@ def main() -> int:
                   f"reason={m['reason']}")
     else:
         print(f"missing_result: none (dispatched={len(dispatched)})")
+    if warnings:
+        print(f"WARN status-unknown {len(warnings)} (적발 아님, 참고)")
     return 0
 
 
