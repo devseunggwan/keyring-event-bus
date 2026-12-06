@@ -18,6 +18,11 @@
 #   router.sh chat-abandoned <task_id> <chat_id>     브리프 실패로 채팅 지운 경우 abandoned 발행
 #   router.sh record-dispatch <task_id> <chat_id>    검증 게이트: 브리프 전달 확인 뒤에만 기록(--verified 필수)
 #
+#   --- 크론 → 버스 글루 (scripts/cron_task.py) ---
+#   router.sh cron-task --job-id <id> --title <t> --lane <l> [--body ...] [--dry-run]
+#       예약 작업이 orchestration.tasks 에 task 를 발행한다. task_id=cron-<job>-<YYYYMMDDHHMM>.
+#       ⚠️ 인프라 복구 크론은 이 경로를 쓰지 말 것(버스가 죽으면 교착). docs/OPERATIONS.md 참고.
+#
 # 발행 시 task_id 가 있으면 그 값을 레코드 키로 써서 같은 작업의 이벤트가 같은 파티션에 순서대로 들어간다.
 set -euo pipefail
 
@@ -92,6 +97,10 @@ case "$cmd" in
   record-dispatch)
     # 검증 게이트: 브리프 전달을 확인한 콘솔만 --verified 로 기록한다.
     python3 "$ROOT/scripts/record_dispatch.py" --verified "$@"
+    ;;
+  cron-task)
+    # 크론 → 버스 글루: 예약 작업을 orchestration.tasks 에 발행한다.
+    python3 "$ROOT/scripts/cron_task.py" "$@"
     ;;
   *)
     echo "unknown command: $cmd" >&2; exit 2;;

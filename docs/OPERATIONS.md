@@ -72,6 +72,49 @@ advances only to the contiguous point where a `task_id` is actually recorded in
 became a recorded dispatch is re-read and re-woken on the next poll, so no
 queued task is silently lost.
 
+## 크론에서 버스 task 발행하기 (cron → bus glue)
+
+예약 작업(크론)이 콘솔을 직접 깨우는 대신, **버스에 task 를 넣기만** 하면 배분·결과
+회수·스레드 답장·채팅 정리 같은 기존 파이프라인의 이점을 그대로 받는다. 그 글루가
+`scripts/cron_task.py` 다(또는 `router.sh cron-task`).
+
+```bash
+# 예약 작업 본문에서:
+~/workspace/orchestrator/scripts/cron_task.py \
+  --job-id repo-pr-triage \
+  --title "레포 열린 PR 정리" \
+  --lane ops \
+  --body "keyring-event-bus 의 열린 PR·배포 헬스·미처리 결과를 점검한다"
+# → orchestration.tasks 에 task_id=cron-repo-pr-triage-<YYYYMMDDHHMM> 로 발행된다.
+#   이후는 평소처럼 dispatch-watch → triage → 배분 → 결과 회수.
+```
+
+- **task_id 규칙**: `cron-<job-id>-<YYYYMMDDHHMM>`(KST). 같은 예약 작업이 같은 분에
+  두 번 발행해도 task_id 가 같아 멱등하게 다뤄진다.
+- **lane**: `research`/`build`/`ops`/`decision`/`external`. 크론이 직접 지정하면 triage
+  키워드 판정을 건너뛴다. 지정하지 않으면 `ops`.
+- **--dry-run**: 발행하지 않고 완성된 payload 만 출력한다(스케줄 검증용).
+- payload 모양은 브리지의 `_ingest` 와 같다(`task_id`/`title`/`goal`/`source`/
+  `decision_points`/`context`). dispatcher 가 `context.goal` 을 배분 이벤트에 싣도록
+  `goal` 을 `context` 에도 넣는다. `source=cron`, `job_id` 로 크론 출처를 남긴다.
+
+### ⚠️ 교착 주의 — 인프라 크론은 버스에 의존하면 안 된다
+
+**인프라 복구 크론(예: `orchestrator-autorecover`)은 절대 이 글루로 바꾸지 않는다.**
+
+버스(레드판다)가 죽으면 이 스크립트가 넣은 task 도 처리할 주체가 없다. 인프라 크론의
+존재 이유가 "버스가 죽었을 때 살리는 것"이므로, 그 크론이 버스에 의존하면 **버스가
+죽었을 때 아무도 복구하지 못하는 교착**이 생긴다. 그래서:
+
+- **인프라 크론**은 지금처럼 **직접** 생존 확인 + `scripts/start-all.sh` 를 돈다.
+  이 글루를 부르지 않는다.
+- **이 글루는 버스가 살아 있어야 의미 있는 일반 점검/정리 작업**에만 쓴다
+  (예: 매일 07:00 "레포 열린 PR 정리", 배포 헬스체크, 미처리 결과 점검).
+
+권장 2단 구조(인프라 크론을 굳이 확장한다면): ① 크론은 그대로 직접 인프라 생존 확인
++ 재기동 → ② **재기동이 필요 없을 때만** "정기 점검" task 를 이 글루로 발행. 즉
+글루는 인프라 복구 경로의 **대체가 아니라 그 뒤에 붙는 부가 점검**이다.
+
 ## Guards
 
 - **Idempotent dispatch**: each dispatch event carries
