@@ -238,7 +238,13 @@ queued task is silently lost.
 | `test-closed` 등 `*-closed` | 종료 | 결과 없어도 정상 |
 | `answered-in-chat` / `answered-in-console` / `answered-in-discord-thread` 등 `answered-in-*` | 종료 | 결과 없어도 정상(채팅에서 답하고 끝낸 작업) |
 | `done` | **정상 완료(종료 아님)** | 결과가 results 에 **있어야** 정상. 없으면 결과 누락으로 적발 |
-| `none` / 빈 값 / 그 밖 | 진행 중 | 유예·생존 판정에 따라 적발 |
+| `none` / 그 밖의 값 | 진행 중 | 유예·생존 판정에 따라 적발 |
+| **필드 자체가 없음** | 판정 불가 | **적발 안 함**, `warnings`(reason=`status-unknown`)에만 기록 |
+
+**같은 task_id 가 여러 줄이면** 마지막 '비어있지 않은' `status` 를 쓴다(초기 배분
+줄엔 status 가 없고, 뒤에 종료 status 를 담은 줄이 붙는다). status 필드가 한 번도
+없던 레코드는 '미상'으로 보아 미종료로 단정하지 않는다 — 실제 데이터의 상당수가
+status 없이 남아 있어, 이걸 미종료로 보면 대량 오탐이 난다(2026-12-06).
 
 **콘솔이 새 종료 표기를 쓰기 시작하면 `scripts/status_vocab.py` 만 갱신한다.**
 (예: `resolved-*`, `handled-*` 같은 새 접두를 쓰게 되면 `CLOSED_PREFIXES` 에 추가.)
