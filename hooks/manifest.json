@@ -61,7 +61,7 @@
       "name": "missing-result-watch",
       "role": "audit",
       "event": "poll",
-      "description": "Flags a verified dispatch that has not been closed and still has no result in orchestration.results after the grace window, and wakes the console so the owning work chat is told to publish its result.",
+      "description": "Flags a verified dispatch that has no result in orchestration.results and whose owning chat is closed/abandoned (or past the grace window with no close record, i.e. unknown liveness), and wakes the console so the owning work chat is told to publish its result. A still-running chat within the grace window is not flagged.",
       "impl": "impl.sh",
       "poll_interval_secs": 60,
       "timeout": 600,

@@ -3,10 +3,15 @@ set -euo pipefail
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../_lib" && pwd)/runtime.sh"
 
 # 결과 누락 적발 → 콘솔 wake.
-# missing_result_scan.py 가 dispatched.jsonl(verified:true, 미종료) 중 유예시간(기본 600초)이
-# 지나도 orchestration.results 에 결과가 없는 작업을 state/missing_results.jsonl 에 적는다.
-# 이 훅은 신규 적발이 있으면 콘솔을 깨운다. 자동 재발행은 하지 않는다(결과 본문을 모른다) —
-# 콘솔이 해당 작업 채팅에 "결과 발행하라"고 지시한다.
+# missing_result_scan.py 가 dispatched.jsonl(verified:true, 미종료) 중 결과가 없는 작업을
+# **채팅 생존(liveness) 기준**으로 판정해 state/missing_results.jsonl 에 적는다.
+#   · chat_events/chat_closed 에 closed·abandoned 기록이 있으면 → 확실한 누락(reason=no-result-after-close)
+#   · 종료 기록이 없고 유예(기본 45분) 안이면 → 진행 중으로 보고 제외
+#   · 유예를 넘겼는데 종료 기록도 없으면 → reason=unknown-liveness 로 적발(콘솔이 생존 확인)
+# 같은 task 재알림은 30분 간격으로만(스캔 스크립트가 스로틀).
+# 자동 재발행은 하지 않는다(결과 본문을 모른다) — 콘솔이 작업 채팅에 결과 발행을 지시한다.
+export MISSING_RESULT_GRACE_SECS="${MISSING_RESULT_GRACE_SECS:-2700}"
+export MISSING_RESULT_REALERT_SECS="${MISSING_RESULT_REALERT_SECS:-1800}"
 python3 "$KEYRING_BUS_ROOT/scripts/missing_result_scan.py" >/dev/null 2>&1 || true
 
 VIO="$KEYRING_BUS_ROOT/state/missing_results.jsonl"
