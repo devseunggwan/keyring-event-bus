@@ -542,7 +542,21 @@ def _result_thread_for(state: dict, tid: str, req_msg: dict) -> str | None:
     return None
 
 
-def _resolve_request(state: dict, tid: str):
+def _question_live(meta: dict, now=None) -> bool:
+    """질문 스레드가 지금 결과를 받을 수 있는지.
+
+    살아있음 = 정리(cleaned) 안 됨 + 스레드 있음 + 정리 예정 시각(cleanup_due)이 아직 안 지남.
+    한 task 에 질문이 여럿일 수 있어서, 결과는 **살아있는** 질문 스레드를 골라야 한다.
+    """
+    if not meta or meta.get("cleaned") or not meta.get("thread_id"):
+        return False
+    due = meta.get("cleanup_due")
+    if now is not None and due is not None and int(due) <= now:
+        return False
+    return True
+
+
+def _resolve_request(state: dict, tid: str, now=None):
     """결과의 task_id 를 등록된 요청/질문에 매칭한다.
 
     부모 후보는 두 곳이다:
@@ -556,6 +570,11 @@ def _resolve_request(state: dict, tid: str):
       1) 정확 일치가 있으면 그것.
       2) 없으면 `<등록된 키>-` 로 시작하는 가장 긴 부모를 고른다
          (req-A 와 req-A-fix 가 둘 다 등록돼 있으면 긴 쪽 우선 — 엉뚱한 요청 방지).
+
+    결정 질문은 한 task 에 여럿일 수 있다(dispatcher 가 `{tid}-dp1`·`{tid}-dp2`·`{tid}-approve`
+    처럼 task_id 는 같고 request_id 는 다른 질문을 만든다). 그래서 질문 후보가 여럿이면
+    **살아있는(live) 질문을 먼저** 고른다: 정리됐거나 cleanup_due 가 지난 질문을 골라
+    결과 답장이 스킵되는 일을 막는다. 삽입 순서에 기대지 않는다.
     반환: (matched_key, is_suffix, from_questions).
       - requests 매칭이면 matched_key 는 requests 의 키, from_questions=False.
       - questions 매칭이면 matched_key 는 questions 의 키(request_id), from_questions=True.
@@ -573,22 +592,31 @@ def _resolve_request(state: dict, tid: str):
     if best:
         return best, True, False
     # 결정 질문(questions): request_id 키와 task_id 필드 둘 다 부모 후보.
+    # 후보를 모아 (정확일치 여부, 키 길이, 살아있음, 최신순) 순으로 고른다.
     qs = state.get("questions") or {}
-    qbest = None  # (rid, matched_key_len)
+    cands = []  # (is_exact, key_len, is_live, created_at, rid)
     for rid, meta in qs.items():
         keys = {rid}
         if meta.get("task_id"):
             keys.add(str(meta["task_id"]))
+        is_live = _question_live(meta, now)
+        created = int(meta.get("created_at") or 0)
         for key in keys:
             if not key:
                 continue
             if tid == key:
-                return rid, False, True
-            if tid.startswith(key + "-") and (qbest is None or len(key) > qbest[1]):
-                qbest = (rid, len(key))
-    if qbest:
-        return qbest[0], True, True
-    return None, False, False
+                cands.append((True, len(key), is_live, created, rid))
+            elif tid.startswith(key + "-"):
+                cands.append((False, len(key), is_live, created, rid))
+    if not cands:
+        return None, False, False
+    # 1) 살아있는 후보만 먼저 — 정확일치 > 긴 키 > 최신.
+    # 2) 살아있는 게 없으면 전체에서 같은 순서로 고른다(호출부가 스킵 로그를 남긴다).
+    live = [c for c in cands if c[2]]
+    pool = live or cands
+    pool.sort(key=lambda c: (c[0], c[1], c[3]), reverse=True)
+    chosen = pool[0]
+    return chosen[4], not chosen[0], True
 
 
 def _reply_result_sync(state: dict) -> None:
@@ -609,13 +637,16 @@ def _reply_result_sync(state: dict) -> None:
         res = rec.get("parsed") or {}
         tid = res.get("task_id") or ""
         key = f"{part}:{rec.get('offset')}"
-        matched_key, is_suffix, from_questions = _resolve_request(state, tid)
+        now = int(time.time())
+        matched_key, is_suffix, from_questions = _resolve_request(state, tid, now)
         is_request_like = tid.startswith("req-") or tid.startswith("test-") or tid.startswith("e2e-")
-        if not is_request_like or not matched_key or key in replied:
+        # 질문(questions) 매칭은 접두사와 무관하게 살린다. publish-request 는 접두사 없는
+        # request_id/task_id 도 받으므로, 접두사 검사로만 거르면 그런 결정 질문의 결과가
+        # 조용히 유실된다(오프셋만 전진). 일반 요청은 기존대로 접두사를 요구한다.
+        if not (is_request_like or from_questions) or not matched_key or key in replied:
             offs[part] = nxt
             save_state(state)
             continue
-        now = int(time.time())
         # 부모 메타: 결정 질문이면 questions[request_id], 일반 요청이면 requests[task_id].
         if from_questions:
             q_meta = (state.get("questions") or {}).get(matched_key)
@@ -623,11 +654,19 @@ def _reply_result_sync(state: dict) -> None:
         else:
             meta = reqs[matched_key]
             # 이 요청의 task_id 로 등록된 질문 스레드가 있으면 그 스레드로 결과를 보낸다.
+            # 한 task 에 질문이 여럿일 수 있으므로, 정리된 것/cleanup_due 지난 것을 건너뛰고
+            # **살아있는** 질문 스레드를 고른다(삽입 순서에 기대지 않음).
             q_meta = None
+            best_created = -1
             for q in (state.get("questions") or {}).values():
-                if q.get("task_id") in (tid, matched_key) and q.get("thread_id"):
+                if q.get("task_id") not in (tid, matched_key):
+                    continue
+                if not _question_live(q, now):
+                    continue
+                created = int(q.get("created_at") or 0)
+                if created >= best_created:
+                    best_created = created
                     q_meta = q
-                    break
         summary = (res.get("summary") or res.get("status") or "").strip()
         status = res.get("status") or ""
         icon = "✅" if status == "done" else ("⚠️" if status else "")
@@ -703,7 +742,11 @@ def _reply_result_sync(state: dict) -> None:
                 # 버튼 custom_id 로 키를 잡는다 → 클릭 핸들러가 정확히 찾는다(#5/#6).
                 state.setdefault("result_msgs", {})[button_cid] = rm
             # 질문 스레드에 결과를 답장했으면, 그제야 스레드 정리 시각을 잡는다(결과 답장 후 정리).
-            if thread_q_meta is not None:
+            # 단 **답한 질문에만**. 미답변 질문에 cleanup_due 를 잡으면 cleanup_threads 가
+            # 답변 전엔 스킵하다가, 5분 뒤 도착한 후속 결과가 마감 경과로 버려지고 스레드는
+            # 답변 때까지 안 지워지는 상태가 된다. 미답변이면 손대지 않고, 답변 시 mark_answered
+            # 가 result_pending/hold_until 을 세우게 둔다.
+            if thread_q_meta is not None and thread_q_meta.get("answered"):
                 thread_q_meta["cleanup_due"] = int(time.time()) + THREAD_CLEANUP_SECS
                 thread_q_meta["result_pending"] = False
                 thread_q_meta.pop("hold_until", None)
@@ -763,7 +806,6 @@ def mark_answered(rid: str, decision: str, note: str, state: dict) -> None:
     meta = state["questions"].get(rid)
     if not meta or meta.get("answered"):
         return
-    meta["answered"] = True
     meta["decision"] = decision
     # 스레드 수명: 결과 답장을 받을 때까지 보관한다.
     # 답 직후 바로 cleanup_due 를 잡으면, 결과가 5분보다 늦게 도착할 때 스레드가 이미 지워져
@@ -773,6 +815,11 @@ def mark_answered(rid: str, decision: str, note: str, state: dict) -> None:
     meta["result_pending"] = True
     meta["hold_until"] = int(time.time()) + THREAD_RESULT_HOLD_MAX_SECS
     meta.pop("cleanup_due", None)
+    # answered 는 **마지막에** 세운다. cleanup_threads 는 워커 스레드에서 돌아 mark_answered 와
+    # 동시에 실행될 수 있다. answered 를 먼저 세우면, hold 필드가 아직 안 보이는 사이 cleanup 이
+    # 답변으로 읽고 스레드를 지울 수 있다(그 뒤 hold 는 이미 나간 DELETE 를 못 막는다).
+    # hold 필드를 먼저 다 채운 뒤 answered 를 세우면 cleanup 이 답변을 볼 때 hold 가 이미 보인다.
+    meta["answered"] = True
     save_state(state)
     produce(ANS_TOPIC, {
         "task_id": meta.get("task_id"),

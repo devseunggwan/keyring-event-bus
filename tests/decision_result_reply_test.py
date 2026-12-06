@@ -18,8 +18,31 @@
 import importlib.util
 import os
 import sys
+import types
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+# discord_bridge 는 게이트웨이용으로 `websockets` 를 모듈 최상단에서 import 한다. 이 테스트는
+# 브리지의 순수 로직(_resolve_request/_reply_result_sync/cleanup_threads)만 검증하므로
+# 게이트웨이 의존성이 없어도 돌아야 한다(필수 체크 tests/run.sh 가 미선언 의존성으로 깨지지 않게).
+# websockets 가 없으면 게이트웨이 import 만 스텁으로 채워 넣는다.
+try:  # pragma: no cover - 환경에 따라 갈림
+    import websockets  # noqa: F401
+except ModuleNotFoundError:  # pragma: no cover
+    _ws = types.ModuleType("websockets")
+    _ws_asyncio = types.ModuleType("websockets.asyncio")
+    _ws_client = types.ModuleType("websockets.asyncio.client")
+
+    def _connect(*_a, **_k):  # 실제 연결은 이 테스트에서 쓰지 않는다
+        raise RuntimeError("websockets stub: gateway connect is not used in this test")
+
+    _ws_client.connect = _connect
+    _ws_asyncio.client = _ws_client
+    _ws.asyncio = _ws_asyncio
+    sys.modules.setdefault("websockets", _ws)
+    sys.modules.setdefault("websockets.asyncio", _ws_asyncio)
+    sys.modules.setdefault("websockets.asyncio.client", _ws_client)
+
 spec = importlib.util.spec_from_file_location("db", os.path.join(ROOT, "scripts", "discord_bridge.py"))
 db = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(db)
@@ -171,6 +194,57 @@ try:
 finally:
     db.delete_thread_and_anchor = _orig_del
     db.save_state = _orig_save
+
+# ---- H. 같은 task_id 질문 여럿: 정리된 옛 질문 말고 살아있는 질문 스레드로 ----
+stH = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
+       "questions": {
+           "req-T-dp1": {"task_id": "req-T", "thread_id": "t-old", "channel_id": "t-old",
+                         "message_id": "q-old", "num": 1, "title": "old", "answered": True,
+                         "cleaned": True, "created_at": 100},
+           "req-T-dp2": {"task_id": "req-T", "thread_id": "t-live", "channel_id": "t-live",
+                         "message_id": "q-live", "num": 2, "title": "live", "answered": True,
+                         "cleaned": False, "created_at": 200}}}
+check("H resolve picks live question over cleaned", ("req-T-dp2", False, True),
+      db._resolve_request(stH, "req-T", NOW))
+posts, stH = stub_run(stH, [{"task_id": "req-T", "status": "done", "summary": "s"}], NOW)
+check("H replied to live question thread", "t-live",
+      posts[0]["path"].split("/channels/")[1].split("/messages")[0] if posts else None)
+
+# ---- I. 접두사 없는 request_id 질문 결과도 답장된다 ----
+stI = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
+       "questions": {"plain-q-1": {"task_id": "plain-task", "thread_id": "t-plain",
+                                   "channel_id": "t-plain", "message_id": "q", "num": 3,
+                                   "title": "plain", "answered": True, "cleaned": False}}}
+posts, stI = stub_run(stI, [{"task_id": "plain-q-1", "status": "done", "summary": "s"}], NOW)
+check("I non-prefixed question result replied", "t-plain",
+      posts[0]["path"].split("/channels/")[1].split("/messages")[0] if posts else None)
+
+# ---- J. 미답변 질문에 결과가 답장돼도 cleanup_due 를 잡지 않는다 ----
+stJ = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
+       "questions": {"req-U": {"task_id": "req-U", "thread_id": "t-unans", "channel_id": "t-unans",
+                               "message_id": "q", "num": 4, "title": "unanswered",
+                               "answered": False, "cleaned": False}}}
+posts, stJ = stub_run(stJ, [{"task_id": "req-U", "status": "done", "summary": "s"}], NOW)
+check("J replied to unanswered question thread", "t-unans",
+      posts[0]["path"].split("/channels/")[1].split("/messages")[0] if posts else None)
+check("J no cleanup_due set for unanswered", None, stJ["questions"]["req-U"].get("cleanup_due"))
+
+# ---- K. mark_answered 는 hold 필드를 먼저 세우고 answered 를 마지막에 세운다 ----
+stK = {"questions": {"req-K": {"task_id": "req-K", "thread_id": "t-k", "channel_id": "t-k",
+                               "message_id": "q", "num": 5, "answered": False, "cleaned": False}}}
+_orig_produce = db.produce
+db.produce = lambda *a, **k: None
+db.save_state = lambda s: None
+try:
+    db.mark_answered("req-K", "approve", "", stK)
+finally:
+    db.produce = _orig_produce
+    db.save_state = _orig_save
+kq = stK["questions"]["req-K"]
+check("K answered set", True, kq.get("answered"))
+check("K result_pending set", True, kq.get("result_pending"))
+check("K hold_until set", True, kq.get("hold_until") is not None)
+check("K cleanup_due cleared", None, kq.get("cleanup_due"))
 
 print("----")
 print(f"RESULT: pass={pass_n} fail={fail_n}")
