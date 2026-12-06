@@ -38,12 +38,17 @@ BROKERS = os.environ.get("RPK_BROKERS", "127.0.0.1:9092")
 
 # ---- 적발 규칙 (2026-12-05 22:10 개정: 오탐 필터)
 # 1) 요청형 문장 패턴만 인정한다. 단순 키워드 포함 여부로 판정하지 않는다.
-#    "사용자 선택이 필요합니다:" 처럼 실제로 사람에게 묻는 문장 모양.
+#    문장마다 (a) 라벨/데이터플래그 제외 (b) 문장 종결 어미 요구 를 거친 뒤에만 매치한다.
+#    (2026-12-07 개정: "※ 확인 필요:" 같은 리포트 데이터 라벨을 사용자 질문으로 오탐하던 문제)
 REQUEST_PATTERNS = [
+    # 사용자/운영자 + 결정어 + 필요/해주/부탁/달라 (사용자 주체가 분명한 요청)
     re.compile(r"(사용자|운영자)[^\n]{0,20}(결정|선택|확인|승인)[^\n]{0,10}(필요|해\s*주|부탁|달라)"),
-    re.compile(r"(결정|선택|확인|승인)이?\s*(필요합니다|필요해요|필요함|필요)"),
+    # 결정어 + '필요합니다/필요해요/필요함' — 종결 어미가 붙은 서술형 요청만. 맨 '필요'(라벨)는 제외.
+    re.compile(r"(결정|선택|확인|승인)이?\s*(필요합니다|필요해요|필요함)"),
+    # 선택지 질문
     re.compile(r"(어느\s*(쪽|안)|무엇으로|어떻게)[^\n]{0,12}(할까요|할지|하시겠|진행할까요|갈까요|고를까요)"),
-    re.compile(r"(진행|배포|적용|머지|발행)할까요\s*\?"),
+    # 동작 + 할까요 / 할까요?
+    re.compile(r"(진행|배포|적용|머지|발행|선택|결정|확인|승인)할까요"),
     re.compile(r"needs?_?user\s*[:=]\s*true", re.IGNORECASE),
 ]
 # 2) 메타 어구(규칙 설명·자기 인용)가 있으면 그 문장은 판정에서 뺀다.
@@ -52,11 +57,18 @@ META = re.compile(
     r"오탐|판정\s*기준|필터|자기\s*설명|요청형\s*문장)",
     re.IGNORECASE,
 )
+# 2-b) 데이터 품질 플래그 — 스크리너(screen_jobs.py)가 실제로 쓰는 어휘. 요청이 아니다.
+#      붙여 쓴 복합어(단계확인필요·연차확인필요·연봉확인필요)는 어디에 나와도 제외.
+DATA_FLAGS = re.compile(r"(단계확인필요|연차확인필요|연봉확인필요)", re.IGNORECASE)
+# 2-c) 목록 마커로 시작하는 항목(※ - · * •)은 라벨/값 안내다.
+LIST_MARKER = re.compile(r"^\s*[※\-·*•]\s*")
+# 2-d) 문장 종결 모양 — 요청형은 물음표나 서술/청유 종결 어미로 끝난다(끝 마침표 허용).
+TERMINATION = re.compile(
+    r"(\?|。|습니다|합니다|해요|해\s*주세요|주세요|부탁드립니다|부탁드려요|"
+    r"할까요|할지|하시겠|고를까요|갈까요)[.!?。]*\s*$"
+)
 # 3) 테스트/검증 레코드는 감사 대상이 아니다.
 TEST_PREFIX = ("test-", "test_", "audit-", "audit_", "verify", "smoke", "e2e", "live-", "probe")
-# 가정/임의 결정 신호(약함) — 요청형 문장과 함께일 때만
-WEAK = re.compile(r"(가정했|가정하고|기본값으로|임의로|제가\s*정했|알아서\s*정)", re.IGNORECASE)
-DECISIONISH = re.compile(r"(결정|선택|옵션|값|설정|방식|정책|기간|금액|일정)", re.IGNORECASE)
 
 CHANNEL_NAME = os.environ.get("DISCORD_DECISION_CHANNEL", "q-keyring")
 
@@ -70,25 +82,66 @@ def _sentences(text: str) -> list[str]:
     return [s.strip() for s in re.split(r"(?<=[.!?。\n])\s*", text or "") if s.strip()]
 
 
-def judge(res: dict) -> tuple[bool, str]:
-    """(적발?, 이유). 요청형 문장 + 메타 아님 + 실제로 decision_requests 에 없음은 호출부에서 확인."""
-    summary = res.get("summary") or ""
-    # 메타 어구가 있는 문장은 제외하고 남은 문장만 본다.
-    body = " ".join(s for s in _sentences(summary) if not META.search(s))
-    needs = res.get("needs_user") is True
-    hit = None
+def _is_data_label(sentence: str) -> bool:
+    """리포트 라벨/데이터 품질 플래그 문장 — 사용자 질문이 아니다."""
+    s = sentence.strip()
+    if DATA_FLAGS.search(s):
+        return True
+    if LIST_MARKER.match(s):
+        return True
+    return False
+
+
+def _match_request(sentence: str):
+    """한 문장에서 요청형 매치를 찾는다. 매치 직후가 콜론이면 라벨이므로 매치 아님."""
     for pat in REQUEST_PATTERNS:
-        m = pat.search(body)
-        if m:
-            hit = m.group(0)
-            break
-    if needs and (hit or not body.strip()):
-        return True, "needs_user=true" + (f" +요청형('{hit[:30]}')" if hit else "")
-    if hit:
-        return True, f"요청형 문장('{hit[:40]}')"
-    if WEAK.search(body) and DECISIONISH.search(body) and hit:
-        return True, "가정/임의 결정 + 요청형"
+        m = pat.search(sentence)
+        if not m:
+            continue
+        tail = sentence[m.end():m.end() + 1]
+        if tail in (":", "："):
+            continue  # "확인 필요:" 같은 라벨
+        return m.group(0)
+    return None
+
+
+def judge(res: dict) -> tuple[bool, str]:
+    """(적발?, 이유). 요청형 문장 + 메타 아님 + 실제 게시 여부는 호출부에서 확인."""
+    summary = res.get("summary") or ""
+    if res.get("needs_user") is True:
+        return True, "needs_user=true"
+    for raw in _sentences(summary):
+        s = raw.strip()
+        if not s:
+            continue
+        if META.search(s):
+            continue
+        if _is_data_label(s):
+            continue
+        if not TERMINATION.search(s):
+            continue  # 종결 어미·물음표 없는 문장은 라벨/구절 → 요청 아님
+        hit = _match_request(s)
+        if hit:
+            return True, f"요청형 문장('{hit[:40]}')"
     return False, ""
+
+
+def is_definite_request(summary: str) -> bool:
+    """자동 발행 직전 좁은 재확인 — 사용자 결정을 확실히 요구하는 문장만 True.
+    물음표로 끝나거나, 청유/서술 종결(해 주세요·부탁드립니다·필요합니다·할까요)이 있는
+    요청형 문장이 하나라도 있어야 한다. 라벨·데이터플래그는 통과 못 한다."""
+    strict = re.compile(
+        r"(\?|해\s*주세요|부탁드립니다|부탁드려요|필요합니다|할까요|하시겠|고를까요)[.!?。]*\s*$"
+    )
+    for raw in _sentences(summary):
+        s = raw.strip()
+        if not s or META.search(s) or _is_data_label(s):
+            continue
+        if not strict.search(s):
+            continue
+        if _match_request(s):
+            return True
+    return False
 
 
 def auto_publish(tid: str, summary: str) -> bool:
@@ -188,9 +241,20 @@ def main() -> int:
     offs = st.setdefault("result_offsets", {})
     seen_viol = set(st.get("violations", []))
 
-    # 1) decision_requests 에 올라온 task_id 집합을 모은다(전체 읽기, 작음)
-    reqs = _run([os.path.join(ROOT, "scripts", "consume_all.sh"), "orchestration.decision_requests"])
+    # 1) 이미 질문이 게시된 task_id 집합을 모은다. 두 곳을 모두 본다:
+    #    (가) decision_requests 토픽  (나) state/discord_bridge.json 의 questions 키.
+    #    request_id 에 -auto / -dp1 / -approve 접미가 붙어도 원 task_id 로 인식한다.
     have_q: set[str] = set()
+
+    def _note_request(tid: str, rid: str) -> None:
+        if tid:
+            have_q.add(tid)
+        # request_id 가 {tid}-auto / {tid}-dp1 / {tid}-approve 형태면 원 task_id 추출
+        m = re.match(r"(.+)-(auto|dp\d+|approve|approve\d+)$", rid or "")
+        if m:
+            have_q.add(m.group(1))
+
+    reqs = _run([os.path.join(ROOT, "scripts", "consume_all.sh"), "orchestration.decision_requests"])
     for line in (reqs.stdout.decode() or "").splitlines():
         line = line.strip()
         if not line:
@@ -203,14 +267,12 @@ def main() -> int:
             continue
         if not v:
             continue
-        tid = v.get("task_id")
-        rid = v.get("request_id") or ""
-        if tid:
-            have_q.add(tid)
-        # request_id 가 {tid}-dp1 / {tid}-approve 형태면 tid 추출
-        m = re.match(r"(.+)-(dp\d+|approve)$", rid)
-        if m:
-            have_q.add(m.group(1))
+        _note_request(v.get("task_id"), v.get("request_id") or "")
+
+    # (나) 브리지 상태 파일의 questions 키 — 자동 발행분은 여기에만 남는다.
+    bridge = load(os.path.join(STATE, "discord_bridge.json"), {})
+    for rid in (bridge.get("questions") or {}).keys():
+        _note_request("", rid)
 
     # 2) 새 결과를 검사
     new_viol = 0
@@ -248,6 +310,14 @@ def main() -> int:
             # 오탐으로 판정 → 기록만 남기고 알림·발행 없음
             st.setdefault("false_positives", []).append(
                 {"task_id": tid, "key": key, "reason": "no-request-pattern", "ts": int(time.time())})
+            st["false_positives"] = st["false_positives"][-500:]
+            offs[part] = nxt
+            continue
+
+        # 자동 발행 직전 좁은 재확인 — 데이터 라벨 오탐이면 발행하지 않고 오탐으로만 남긴다.
+        if not is_definite_request(summary):
+            st.setdefault("false_positives", []).append(
+                {"task_id": tid, "key": key, "reason": "not-definite-request", "ts": int(time.time())})
             st["false_positives"] = st["false_positives"][-500:]
             offs[part] = nxt
             continue
