@@ -72,20 +72,31 @@ notice on stderr; split at the section boundaries and send in order.
 
 ### Step 2: Deliver to the Discord thread
 
-**Preferred — results topic.** Publish the markdown as a result; the bridge
-replies to the originating `q-keyring` thread:
+**Path check (verified 2026-12-07).** The bridge (`scripts/discord_bridge.py`
+`_reply_result_sync`) follows `orchestration.results` and posts each result to
+the originating thread — logs show `replied result <id> -> 200 (thread <id>)`.
+So publishing to the results topic **does** reach the thread.
 
-```bash
-scripts/router.sh publish-result \
-  '{"task_id":"<id>","status":"done","summary":"<headhunter markdown>","chat_id":"<thread or chat id>"}'
-```
+**Size limit — this is the catch.** The bridge truncates a result to
+`summary[:1700]` / `content[:1900]` and appends a "확인" button. A full
+per-job recommendation is ~7,700 chars, so a single results-topic publish will
+be **cut off**. Choose by length:
 
-Confirm it landed: `scripts/consume_all.sh orchestration.results | grep <id>`.
-The bridge posts the reply — check `state/discord_bridge.json` `replied_results`
-or the bridge log for `skip result reply`.
+- **Short recommendation (< ~1,700 chars)** — publish via results topic; the
+  bridge replies to the thread:
 
-**Fallback — direct REST POST** (when the bridge did not reply, or the message
-is long/markdown-heavy). Use the bot token + proxy env, ASCII filename only:
+  ```bash
+  scripts/router.sh publish-result \
+    '{"task_id":"<id>","status":"done","summary":"<markdown>","chat_id":"<chat id>"}'
+  ```
+
+  Confirm: `scripts/consume_all.sh orchestration.results | grep <id>`, then check
+  `state/discord_bridge.json` `replied_results` or the bridge log.
+
+- **Long recommendation (the normal case, > ~1,700 chars)** — the results path
+  truncates, so post **directly to the thread via REST**, split at section
+  boundaries (Discord caps each message at 2000 chars). Use the bot token +
+  proxy env, ASCII filename only:
 
 ```bash
 set -a; source ~/.config/keyring/discord_bot.env; \
