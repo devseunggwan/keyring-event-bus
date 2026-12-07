@@ -72,47 +72,45 @@ notice on stderr; split at the section boundaries and send in order.
 
 ### Step 2: Deliver to the Discord thread
 
-**Path check (verified 2026-12-07).** The bridge (`scripts/discord_bridge.py`
-`_reply_result_sync`) follows `orchestration.results` and posts each result to
-the originating thread — logs show `replied result <id> -> 200 (thread <id>)`.
-So publishing to the results topic **does** reach the thread.
-
-**Size limit — this is the catch.** The bridge truncates a result to
-`summary[:1700]` / `content[:1900]` and appends a "확인" button. A full
-per-job recommendation is ~7,700 chars, so a single results-topic publish will
-be **cut off**. Choose by length:
-
-- **Short recommendation (< ~1,700 chars)** — publish via results topic; the
-  bridge replies to the thread:
-
-  ```bash
-  scripts/router.sh publish-result \
-    '{"task_id":"<id>","status":"done","summary":"<markdown>","chat_id":"<chat id>"}'
-  ```
-
-  Confirm: `scripts/consume_all.sh orchestration.results | grep <id>`, then check
-  `state/discord_bridge.json` `replied_results` or the bridge log.
-
-- **Long recommendation (the normal case, > ~1,700 chars)** — the results path
-  truncates, so post **directly to the thread via REST**, split at section
-  boundaries (Discord caps each message at 2000 chars). Use the bot token +
-  proxy env, ASCII filename only:
+**Default path = REST, split into several messages.** A per-job recommendation
+is almost always long (the 2026-12-06 run was ~7,700 chars for 15 jobs), and
+the results topic path is not safe for it — the bridge
+(`scripts/discord_bridge.py` `_reply_result_sync`) truncates a result to
+`summary[:1700]` / `content[:1900]` and appends a "확인" button. So **post the
+recommendation directly to the thread via REST, split at section boundaries**
+(Discord caps each message at 2000 chars). Use the bot token + proxy env, ASCII
+filename only:
 
 ```bash
 set -a; source ~/.config/keyring/discord_bot.env; \
         source ~/.config/keyring/orchestrator_proxy.env; set +a
+# /tmp/rec.md = recommend_jobs.py output; split into <=1900-char chunks first
 curl -s -X POST \
   "https://discord.com/api/v10/channels/<thread_id>/messages" \
   -H "Authorization: Bot $DISCORD_BOT_TOKEN" \
   -H "Content-Type: application/json" \
-  -d "$(python3 -c 'import json,sys;print(json.dumps({"content":open(sys.argv[1]).read()}))' /tmp/rec.md)"
+  -d "$(python3 -c 'import json,sys;print(json.dumps({"content":open(sys.argv[1]).read()}))' /tmp/chunk1.md)"
 ```
 
-(Discord caps message content at 2000 chars — split long markdown into several
-POSTs at section boundaries. For a file, use multipart and an ASCII filename.)
+(Split long markdown into several POSTs at section boundaries — header,
+신규, 기존, 장기게시, Top3. For a file, use multipart and an ASCII filename.)
+
+**Results topic = short summaries only.** The bridge *does* reply to the
+originating thread from `orchestration.results` (verified 2026-12-07: logs show
+`replied result <id> -> 200 (thread <id>)`), so use it only for a short
+one-line/status summary that fits under ~1,700 chars:
+
+```bash
+scripts/router.sh publish-result \
+  '{"task_id":"<id>","status":"done","summary":"<한 줄 요약>","chat_id":"<chat id>"}'
+```
+
+Confirm: `scripts/consume_all.sh orchestration.results | grep <id>`, then check
+`state/discord_bridge.json` `replied_results` or the bridge log.
 
 ## Done when
 
 - The recommendation markdown was produced from the real shortlist.
-- It is visible on the originating Discord thread (results reply or REST POST).
+- It is visible on the originating Discord thread (REST split POST for a full
+  recommendation, results topic only for a short summary).
 - New vs. existing split matches `job_history.json` `first_seen` values.
