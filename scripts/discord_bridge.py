@@ -642,6 +642,211 @@ def _task_title_from_queue(tid: str) -> str | None:
     return title
 
 
+# ---------------------------------------------------------------- result embed format
+#
+# 결과 답장은 Embed 로 보낸다. 평문 한 덩어리(헤더 + 파이프 나열 + 굵게 남발)는 모바일에서
+# 벽처럼 보이고 내부 task_id 가 맨 위를 잡아먹었다. Embed 는 제목/본문/색/필드를 분리해
+# 계층이 보이게 한다. 아래 한도는 Discord 문서 기준(메시지 1건 합계 6000자).
+EMBED_TITLE_LIMIT = 256
+EMBED_DESC_LIMIT = 4096
+EMBED_FIELD_NAME_LIMIT = 256
+EMBED_FIELD_VALUE_LIMIT = 1024
+EMBED_FOOTER_LIMIT = 2048
+EMBED_TOTAL_LIMIT = 6000      # 한 메시지에 실리는 모든 embed 의 title+desc+fields+footer 합
+EMBED_MAX_PER_MSG = 10        # 한 메시지에 실을 수 있는 embed 개수
+RESULT_FOOTER_TEXT = "키링 오케스트레이터"
+
+STATUS_COLORS = {"done": 0x2ECC71, "needs_user": 0xF1C40F, "failed": 0xE74C3C}
+STATUS_LABELS = {"done": "완료", "needs_user": "사용자 확인 필요", "failed": "실패"}
+
+
+def _result_status_key(status: str | None, needs_user: bool = False) -> str:
+    """결과 상태를 embed 색·아이콘 키로 정규화한다(순수)."""
+    s = (status or "").strip().lower()
+    if needs_user or s == "needs_user":
+        return "needs_user"
+    if s in STATUS_COLORS:
+        return s
+    return "done" if not s else s
+
+
+def _status_icon(key: str) -> str:
+    return {"done": "✅", "needs_user": "⚠️", "failed": "❌"}.get(key, "📋")
+
+
+def _status_color(key: str) -> int:
+    return STATUS_COLORS.get(key, 0x95A5A6)  # 모르는 상태는 회색
+
+
+def _result_embed_title(tid: str, req_title: str | None,
+                        task_title: str | None, status_key: str) -> str:
+    """결과 embed 제목 = 아이콘 + 요청 주제. task_id 는 절대 넣지 않는다(순수)."""
+    icon = _status_icon(status_key)
+    for raw in (req_title, task_title):
+        name = _clean_thread_name(raw or "", EMBED_TITLE_LIMIT - 3)
+        if name and name != tid:
+            return f"{icon} {name}"[:EMBED_TITLE_LIMIT]
+    return f"{icon} 요청 처리 결과"
+
+
+_PIPE_FENCE_RE = re.compile(r"^```")
+
+
+def _format_summary(summary: str) -> str:
+    """본문 마크다운 후처리(순수).
+
+    `a | b | c | d` 처럼 파이프로 여러 정보를 한 줄에 밀어넣은 **연속된 줄 묶음**은
+    모바일에서 줄바꿈이 지저분하게 깨진다. 그런 묶음(2줄 이상, 각 줄 파이프 2개 이상)은
+    코드블록으로 감싸 고정폭으로 정렬한다. 파이프를 `\\n` 으로 바꾸지는 않는다(표가
+    깨질 위험). 한 줄짜리 파이프 줄은 손대지 않는다.
+    """
+    text = (summary or "").replace("\r", "")
+    lines = text.split("\n")
+    out: list[str] = []
+    i = 0
+    in_fence = False
+    while i < len(lines):
+        stripped = lines[i].strip()
+        # 이미 코드블록 안이면 파이프 줄도 그대로 둔다(울타리 중복 방지).
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            out.append(lines[i])
+            i += 1
+            continue
+        if not in_fence and lines[i].count("|") >= 2:
+            j = i
+            run = []
+            while (j < len(lines) and lines[j].count("|") >= 2
+                   and not lines[j].strip().startswith("```")):
+                run.append(lines[j].rstrip())
+                j += 1
+            if len(run) >= 2:
+                out.append("```")
+                out.extend(run)
+                out.append("```")
+                i = j
+                continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out).strip()
+
+
+def _split_text_on_boundary(text: str, limit: int) -> list[str]:
+    """긴 본문을 문단 → 줄 → 문장 → 단어 경계에서 자른다(순수). 문장 중간 절단 금지.
+
+    코드블록 울타리가 조각 사이에서 열린 채 끊기면 닫고 다음 조각에서 다시 연다.
+    """
+    text = (text or "").strip()
+    if not text:
+        return []
+    if len(text) <= limit:
+        return [text]
+    parts: list[str] = []
+    rest = text
+    while len(rest) > limit:
+        window = rest[:limit]
+        cut = window.rfind("\n\n")
+        if cut < limit // 2:
+            cut = window.rfind("\n")
+        if cut < limit // 2:
+            cut = -1
+            for m in re.finditer(r"[.!?。！？][\s\"')\]]", window):
+                if m.end() >= limit // 2:
+                    cut = m.end()
+        if cut < limit // 2:
+            cut = window.rfind(" ")
+        if cut < limit // 2:
+            cut = limit
+        parts.append(rest[:cut].rstrip())
+        rest = rest[cut:].lstrip()
+    if rest:
+        parts.append(rest)
+    # 코드블록 울타리 균형 맞추기: 조각마다 ``` 개수가 홀수면 닫고/열어 준다.
+    balanced: list[str] = []
+    reopen = False
+    for p in parts:
+        if reopen:
+            p = "```\n" + p
+        if p.count("```") % 2 == 1:
+            p = p + "\n```"
+            reopen = True
+        else:
+            reopen = False
+        balanced.append(p)
+    return balanced
+
+
+def _build_result_embeds(status: str | None, needs_user: bool, title: str,
+                         body: str, fields: list[dict] | None = None,
+                         ts: str | None = None) -> list[list[dict]]:
+    """결과 하나를 embed 메시지 묶음으로 만든다(순수).
+
+    반환: [[embed, ...], ...] — 바깥 리스트는 '메시지' 단위. 한 메시지 합계가
+    EMBED_TOTAL_LIMIT 을 넘으면 다음 메시지로 넘긴다. footer·timestamp 는 마지막 embed.
+    """
+    key = _result_status_key(status, needs_user)
+    color = _status_color(key)
+    fields = fields or []
+    title = (title or "")[:EMBED_TITLE_LIMIT]
+    chunks = _split_text_on_boundary(_format_summary(body), EMBED_DESC_LIMIT) or [""]
+    stamp = ts or datetime.now(timezone.utc).isoformat()
+
+    messages: list[list[dict]] = []
+    cur: list[dict] = []
+    cur_len = 0
+    first = True
+    for chunk in chunks:
+        t = title if first else None
+        f = fields if first else []
+        piece_len = len(t or "") + len(chunk) + sum(
+            len(x.get("name", "")) + len(x.get("value", "")) for x in f) + 40
+        if cur and (cur_len + piece_len > EMBED_TOTAL_LIMIT
+                    or len(cur) >= EMBED_MAX_PER_MSG):
+            messages.append(cur)
+            cur, cur_len = [], 0
+        e: dict = {"color": color, "description": chunk}
+        if t:
+            e["title"] = t
+        if f:
+            e["fields"] = f
+        cur.append(e)
+        cur_len += piece_len
+        first = False
+    if cur:
+        messages.append(cur)
+    if not messages:
+        messages = [[{"color": color, "description": "", "title": title}]]
+    last = messages[-1][-1]
+    last["footer"] = {"text": RESULT_FOOTER_TEXT[:EMBED_FOOTER_LIMIT]}
+    last["timestamp"] = stamp
+    return messages
+
+
+def _build_result_fields(res: dict, meta: dict, is_suffix: bool) -> list[dict]:
+    """결과에서 구조화 필드를 뽑는다(순수). 본문에 task_id 를 넣지 않기 위한 자리."""
+    fields: list[dict] = []
+    if is_suffix:
+        parent_title = _clean_thread_name(meta.get("title") or "", EMBED_FIELD_VALUE_LIMIT)
+        if parent_title:
+            fields.append({"name": "이어받은 작업", "value": parent_title,
+                           "inline": False})
+    nxt = (res.get("next_action") or res.get("next") or "").strip()
+    if nxt:
+        fields.append({"name": "다음 행동",
+                       "value": nxt[:EMBED_FIELD_VALUE_LIMIT], "inline": False})
+    return fields[:25]
+
+
+def _result_plaintext_fallback(tid: str, status: str, summary: str,
+                               matched_key: str, is_suffix: bool) -> str:
+    """embed 생성이 실패했을 때 쓰는 기존 평문 형식(원문 유실 방지, 순수)."""
+    icon = "✅" if status == "done" else ("⚠️" if status else "")
+    header = f"{icon} **요청 처리 결과** ({tid})"
+    if is_suffix:
+        header += f"\n↳ 후속 결과 · 부모 요청: {matched_key}"
+    return f"{header}\n{(summary or '')[:1700]}\n\n확인하셨으면 아래 **확인** 버튼을 눌러 이 결과 메시지를 정리하세요.".strip()
+
+
 def _result_thread_for(state: dict, tid: str, req_msg: dict) -> str | None:
     """원 요청 메시지에 결과 스레드를 확보한다. 이미 있으면 그 id 를, 없으면 만든다."""
     rthreads = state.setdefault("result_threads", {})
@@ -806,14 +1011,8 @@ def _reply_result_sync(state: dict) -> None:
                     q_meta = q
         summary = (res.get("summary") or res.get("status") or "").strip()
         status = res.get("status") or ""
-        icon = "✅" if status == "done" else ("⚠️" if status else "")
-        header = f"{icon} **요청 처리 결과** ({tid})"
-        if is_suffix:
-            parent_title = (meta.get("title") or "").strip()
-            header += f"\n↳ 후속 결과 · 부모 요청: {matched_key}"
-            if parent_title:
-                header += f" — {parent_title[:120]}"
-        content = f"{header}\n{summary[:1700]}\n\n확인하셨으면 아래 **확인** 버튼을 눌러 이 결과 메시지를 정리하세요.".strip()
+        needs_user = res.get("needs_user") is True
+        status_key = _result_status_key(status, needs_user)
         # Discord custom_id 는 100자 제한. 긴 task_id 를 넣으면 잘리면서 partition/offset 이
         # 사라져 서로 다른 결과가 같은 키로 덮인다(#5). 그래서 **task_id 없이** 결과 토픽의
         # (partition, offset)만으로 만든 짧고 유일한 키를 버튼과 추적에 함께 쓴다.
@@ -853,13 +1052,9 @@ def _reply_result_sync(state: dict) -> None:
         if not target_ch and not from_questions:
             target_ch = _result_thread_for(state, matched_key, meta)
             is_result_thread = bool(target_ch)
-        payload = {"content": content[:1900], "components": components,
-                   "allowed_mentions": {"parse": []}}
         if not target_ch:
             # 스레드 생성 불가(원 메시지 없음 등) → 원 요청 메시지 답장으로 폴백
             target_ch = meta.get("channel_id")
-            if meta.get("message_id"):
-                payload["message_reference"] = {"message_id": meta["message_id"], "fail_if_not_exists": False}
             if not target_ch:
                 print(f"skip result reply {tid}: no target channel for {matched_key}", flush=True)
                 replied.append(key)
@@ -867,13 +1062,61 @@ def _reply_result_sync(state: dict) -> None:
                 offs[part] = nxt
                 save_state(state)
                 continue
-        code, msg = api("POST", f"/channels/{target_ch}/messages", payload)
-        print(f"replied result {tid} -> {code} (thread {target_ch})", flush=True)
-        if code in (200, 201):
+        ref = None
+        if not is_result_thread and not (q_meta and q_meta.get("thread_id") == target_ch):
+            if meta.get("message_id"):
+                ref = {"message_id": meta["message_id"], "fail_if_not_exists": False}
+
+        # 제목 = 아이콘 + 요청 주제(task_id 노출 금지). 후속이면 부모 제목을 필드로.
+        req_title = (meta.get("title") or "").strip()
+        task_title = _task_title_from_queue(matched_key)
+        title = _result_embed_title(tid, req_title, task_title, status_key)
+        fields = _build_result_fields(res, meta, is_suffix)
+
+        # embed 생성. 실패하면 기존 평문으로 폴백(원문 유실 방지).
+        messages = None
+        try:
+            messages = _build_result_embeds(status, needs_user, title, summary, fields)
+        except Exception as e:  # noqa: BLE001 — 어떤 실패든 평문 폴백
+            print(f"result embed build failed {tid}: {e!r} — falling back to plaintext", flush=True)
+            messages = None
+
+        sent_first = None
+        if messages:
+            ok_all = True
+            for mi, embeds in enumerate(messages):
+                payload = {"embeds": embeds, "allowed_mentions": {"parse": []}}
+                if mi == 0 and components:
+                    payload["components"] = components
+                if mi == 0 and ref:
+                    payload["message_reference"] = ref
+                mcode, mmsg = api("POST", f"/channels/{target_ch}/messages", payload)
+                print(f"replied result {tid} -> {mcode} (thread {target_ch}, embed msg {mi})", flush=True)
+                if mcode not in (200, 201):
+                    ok_all = False
+                    break
+                if mi == 0:
+                    sent_first = mmsg
+            if not ok_all:
+                messages = None  # 일부 실패 → 평문 폴백(중복 위험 최소화)
+                sent_first = None
+
+        if not messages:
+            content = _result_plaintext_fallback(tid, status, summary, matched_key, is_suffix)
+            payload = {"content": content[:1900], "allowed_mentions": {"parse": []}}
+            if components:
+                payload["components"] = components
+            if ref:
+                payload["message_reference"] = ref
+            code, msg = api("POST", f"/channels/{target_ch}/messages", payload)
+            print(f"replied result {tid} -> {code} (thread {target_ch}, plaintext fallback)", flush=True)
+            sent_first = msg if code in (200, 201) else None
+
+        if sent_first is not None:
             replied.append(key)
             state["replied_results"] = replied[-500:]
-            if isinstance(msg, dict) and msg.get("id"):
-                rm = {"channel_id": target_ch, "message_id": msg["id"], "created_at": int(time.time())}
+            if isinstance(sent_first, dict) and sent_first.get("id"):
+                rm = {"channel_id": target_ch, "message_id": sent_first["id"], "created_at": int(time.time())}
                 if is_result_thread:
                     rm["thread_id"] = target_ch
                 # 버튼 custom_id 로 키를 잡는다 → 클릭 핸들러가 정확히 찾는다(#5/#6).
@@ -1232,7 +1475,13 @@ def sweep_parent_channel(state: dict, bot_id: str | None, force: bool = False) -
             continue
         content = (m.get("content") or "")
         # 우리 흔적으로 보이는 것만(다른 시스템 봇 메시지 보호). type 18 = 스레드 스타터.
-        if not (m.get("type") == 18 or OUR_MARK.match(content)):
+        # 결과 embed 는 content 가 비어 있으므로 footer 로 우리 것임을 식별한다.
+        embeds = m.get("embeds") or []
+        is_our_embed = any(
+            ((e.get("footer") or {}).get("text") or "") == RESULT_FOOTER_TEXT
+            for e in embeds if isinstance(e, dict)
+        )
+        if not (m.get("type") == 18 or OUR_MARK.match(content) or is_our_embed):
             continue
         try:
             created_ms = (int(mid) >> 22) + 1420070400000

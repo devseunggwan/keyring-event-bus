@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""결과 답장 Embed 포맷 회귀 테스트 (순수 함수만, discord/broker 불필요).
+
+다루는 결함:
+  결과 답장이 평문 한 덩어리(헤더 + 내부 task_id + 파이프 나열 + 굵게 남발)라
+  모바일에서 가독성이 나빴고, 1,700자에서 문장 중간이 뚝 끊겼다.
+
+검증:
+  A. 제목: 아이콘 + 요청 주제, task_id 노출 없음
+  B. 색/아이콘: done/needs_user/failed
+  C. 짧은 결과 → embed 1개 메시지 1개
+  D. 4,096자 초과 → description 분할, 경계 절단(문장 중간 아님)
+  E. 파이프 나열(2줄 이상) → 코드블록 고정폭, 한 줄짜리는 그대로
+  F. needs_user → 노란색·경고 아이콘
+  G. 빈 summary → 크래시 없음
+  H. 총 6000자 한도 → 여러 메시지로 분할
+  I. footer·timestamp 는 마지막 embed 에만
+  J. 평문 폴백 문자열 유지
+  K. 필드 분리(후속 작업 / 다음 행동)
+"""
+import importlib.util
+import os
+import sys
+import types
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+# discord_bridge 는 게이트웨이용 websockets 를 최상단에서 import 한다 — 스텁으로 채운다.
+try:  # pragma: no cover
+    import websockets  # noqa: F401
+except ModuleNotFoundError:  # pragma: no cover
+    _ws = types.ModuleType("websockets")
+    _ws_asyncio = types.ModuleType("websockets.asyncio")
+    _ws_client = types.ModuleType("websockets.asyncio.client")
+
+    def _connect(*_a, **_k):
+        raise RuntimeError("websockets stub")
+
+    _ws_client.connect = _connect
+    _ws_asyncio.client = _ws_client
+    _ws.asyncio = _ws_asyncio
+    sys.modules.setdefault("websockets", _ws)
+    sys.modules.setdefault("websockets.asyncio", _ws_asyncio)
+    sys.modules.setdefault("websockets.asyncio.client", _ws_client)
+
+spec = importlib.util.spec_from_file_location("db", os.path.join(ROOT, "scripts", "discord_bridge.py"))
+db = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(db)
+
+pass_n = fail_n = 0
+
+
+def check(name, expected, actual):
+    global pass_n, fail_n
+    if expected == actual:
+        print(f"PASS | {name}")
+        pass_n += 1
+    else:
+        print(f"FAIL | {name} | expected={expected!r} actual={actual!r}")
+        fail_n += 1
+
+
+def ok(name, cond, detail=""):
+    global pass_n, fail_n
+    if cond:
+        print(f"PASS | {name}")
+        pass_n += 1
+    else:
+        print(f"FAIL | {name} | {detail}")
+        fail_n += 1
+
+
+# ---- A. 제목 ----
+check("A 원문 제목 사용",
+      "✅ 새 공고 발굴 — 재무 지속성 반영",
+      db._result_embed_title("req-1579", "새 공고 발굴 — 재무 지속성 반영", "무시", "done"))
+check("A 원문 없으면 task 제목",
+      "✅ 디스코드 포맷 개선",
+      db._result_embed_title("req-1579", "", "디스코드 포맷 개선", "done"))
+check("A 둘 다 없으면 폴백",
+      "✅ 요청 처리 결과",
+      db._result_embed_title("req-1579", None, None, "done"))
+# task_id 그 자체인 후보는 제목이 아니다
+check("A 후보==tid → 폴백",
+      "✅ 요청 처리 결과",
+      db._result_embed_title("req-1579", "req-1579", "req-1579", "done"))
+ok("A 제목에 task_id 미노출",
+   "req-1579" not in db._result_embed_title("req-1579", "제목", None, "done"))
+
+# ---- B. 색/아이콘 ----
+check("B done 아이콘", "✅", db._status_icon(db._result_status_key("done")))
+check("B failed 아이콘", "❌", db._status_icon(db._result_status_key("failed")))
+check("B needs_user 상태키", "needs_user", db._result_status_key("done", needs_user=True))
+check("B needs_user 아이콘", "⚠️", db._status_icon("needs_user"))
+check("B done 색", 0x2ECC71, db._status_color("done"))
+check("B needs_user 색", 0xF1C40F, db._status_color("needs_user"))
+check("B failed 색", 0xE74C3C, db._status_color("failed"))
+
+# ---- C. 짧은 결과 ----
+msgs = db._build_result_embeds("done", False, "✅ 짧은 결과", "한 줄 요약입니다.")
+check("C 메시지 1개", 1, len(msgs))
+check("C embed 1개", 1, len(msgs[0]))
+check("C 제목", "✅ 짧은 결과", msgs[0][0]["title"])
+check("C 본문", "한 줄 요약입니다.", msgs[0][0]["description"])
+
+# ---- D. 4,096자 초과 분할 + 경계 절단 ----
+long_body = " ".join(f"문장{i}번째입니다." for i in range(600))
+msgs = db._build_result_embeds("done", False, "✅ 긴 결과", long_body)
+ok("D 여러 embed 로 분할", sum(len(m) for m in msgs) >= 2, len(msgs))
+ok("D description 한도 이하",
+   all(len(e["description"]) <= db.EMBED_DESC_LIMIT for m in msgs for e in m))
+# 각 조각이 문장부호/줄바꿈/공백 경계에서 끝나야 한다(단어 중간 절단 금지)
+for m in msgs:
+    for e in m:
+        d = e["description"]
+        ok(f"D 경계 절단(끝={d[-6:]!r})",
+           d.endswith((".", "!", "?", "```")) or d.endswith(" ") or "\n" in d[-3:],
+           d[-10:])
+
+# ---- E. 파이프 나열 ----
+pipe_body = ("① 아임웹 DE | 이커머스 | 흑자 | 서울\n"
+             "② 볼트테크 DE | 핀테크 | 흑자 | 서울\n"
+             "③ 미리디 DE | 디자인 | 3~5년 | 서울")
+formatted = db._format_summary(pipe_body)
+ok("E 2줄 이상 파이프 → 코드블록", "```" in formatted and pipe_body.split("\n")[0] in formatted)
+# 한 줄짜리 파이프는 그대로
+one_line = "한 줄 | 파이프 | 유지"
+check("E 한 줄 파이프 그대로", one_line, db._format_summary(one_line))
+# 코드블록 안 파이프 줄은 다시 감싸지 않는다(울타리 중복 방지)
+fenced = "```\na | b | c\nd | e | f\n```"
+check("E 기존 코드블록 보존", fenced, db._format_summary(fenced))
+
+# ---- F. needs_user ----
+msgs = db._build_result_embeds("done", True, "⚠️ 확인 필요", "선택지를 골라 주세요.")
+check("F needs_user 색", 0xF1C40F, msgs[0][0]["color"])
+check("F needs_user 아이콘 제목", "⚠️ 확인 필요", msgs[0][0]["title"])
+
+# ---- G. 빈 summary ----
+msgs = db._build_result_embeds("done", False, "✅ 빈 결과", "")
+ok("G 빈 summary 크래시 없음", len(msgs) == 1 and "description" in msgs[0][0])
+msgs = db._build_result_embeds("", False, "📋 상태 없음", "")
+ok("G 상태·본문 모두 빈 값", len(msgs) == 1)
+
+# ---- H. 총 6000자 한도 → 여러 메시지 ----
+huge = "가나다라마바사 " * 2000  # 약 1.4만 자
+msgs = db._build_result_embeds("done", False, "✅ 거대 결과", huge)
+ok("H 여러 메시지로 분할", len(msgs) >= 2, len(msgs))
+for m in msgs:
+    total = sum(len(e.get("title", "")) + len(e.get("description", ""))
+                + sum(len(f.get("name", "")) + len(f.get("value", "")) for f in e.get("fields", []))
+                for e in m)
+    ok(f"H 메시지당 6000자 이하({total})", total <= db.EMBED_TOTAL_LIMIT)
+
+# ---- I. footer·timestamp 는 마지막 embed 에만 ----
+msgs = db._build_result_embeds("done", False, "✅ 결과", long_body)
+ok("I 첫 embed footer 없음", "footer" not in msgs[0][0])
+ok("I 마지막 embed footer 있음", msgs[-1][-1].get("footer", {}).get("text") == db.RESULT_FOOTER_TEXT)
+ok("I timestamp 있음", "timestamp" in msgs[-1][-1])
+
+# ---- J. 평문 폴백 ----
+fb = db._result_plaintext_fallback("req-1", "done", "요약", "req-1", False)
+ok("J 폴백 헤더", fb.startswith("✅ **요청 처리 결과** (req-1)"))
+ok("J 폴백 확인 안내", "확인" in fb)
+fb2 = db._result_plaintext_fallback("req-1-fix", "failed", "실패", "req-1", True)
+ok("J 폴백 후속 표기", "부모 요청: req-1" in fb2)
+
+# ---- K. 필드 분리 ----
+fields = db._build_result_fields({"next_action": "아임웹에 지원하기"}, {"title": "새 공고 발굴"}, True)
+names = [f["name"] for f in fields]
+ok("K 이어받은 작업 필드", "이어받은 작업" in names)
+ok("K 다음 행동 필드", "다음 행동" in names)
+msgs = db._build_result_embeds("done", False, "✅ 결과", "본문", fields)
+ok("K 필드가 embed 에 실림", msgs[0][0].get("fields") == fields)
+# 필드 value 한도
+big_fields = db._build_result_fields({"next_action": "가" * 3000}, {}, False)
+ok("K 필드 value 1024자 이하", len(big_fields[0]["value"]) <= db.EMBED_FIELD_VALUE_LIMIT)
+
+print(f"\n{pass_n} passed, {fail_n} failed")
+sys.exit(1 if fail_n else 0)
