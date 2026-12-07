@@ -567,6 +567,81 @@ async def delete_later(channel_id: str, message_id: str, secs: int) -> None:
     print(f"deleted {message_id} -> {code}", flush=True)
 
 
+_MENTION_CHARS_RE = re.compile(r"[#@]")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?。！？])\s+")
+
+
+def _clean_thread_name(raw: str, limit: int = 60) -> str:
+    """스레드 이름 후보를 Discord 규칙에 맞게 다듬는다(순수).
+
+    - 줄바꿈·연속 공백을 한 칸으로 접고 앞뒤 공백을 지운다.
+    - 멘션을 유발하는 `#`·`@` 를 지운다.
+    - limit 자를 넘으면 첫 문장까지만, 첫 문장도 넘으면 limit 에서 자른다.
+    비었으면 "" 을 돌려준다(호출부가 다음 후보로 넘어가게).
+    """
+    s = (raw or "").replace("\r", " ").replace("\n", " ").strip()
+    s = re.sub(r"\s+", " ", s)
+    s = _MENTION_CHARS_RE.sub("", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s:
+        return ""
+    if len(s) > limit:
+        first = _SENTENCE_SPLIT_RE.split(s, maxsplit=1)[0].strip()
+        if first and len(first) <= limit:
+            s = first
+        else:
+            # 문장 경계가 없으면 limit 에서 자르되, 단어(공백) 중간에서 끊기지 않게
+            # 마지막 공백 앞에서 자른다(공백이 너무 앞이면 그냥 limit 절단).
+            cut = s[:limit].rstrip()
+            sp = cut.rfind(" ")
+            if sp >= limit // 2:
+                cut = cut[:sp].rstrip()
+            s = cut
+    return s
+
+
+def _result_thread_name(tid: str, req_title: str | None,
+                        task_title: str | None = None, limit: int = 60) -> str:
+    """결과 스레드 이름을 정한다(순수, API 호출 없음).
+
+    우선순위: ① 요청 원문 제목 → ② task 제목 → ③ `결과 {tid}` 폴백.
+    각 후보는 `_clean_thread_name` 으로 다듬고, 비면 다음 후보로 넘어간다.
+    """
+    for raw in (req_title, task_title):
+        name = _clean_thread_name(raw or "", limit)
+        # 후보가 task_id 그 자체면 제목이 아니라 폴백 신호다(dispatcher 가 title 없는
+        # task 의 title 을 task_id 로 채운다). 그런 값은 건너뛰고 다음 후보로.
+        if name and name != tid:
+            return name
+    return f"결과 {tid}"[:limit]
+
+
+def _task_title_from_queue(tid: str) -> str | None:
+    """`state/dispatch.queue.jsonl` 에서 task_id 의 title 을 찾는다(마지막 항목 우선).
+
+    결과 스레드 이름의 3순위 폴백. 파일이 없거나 못 찾으면 None.
+    """
+    path = os.path.join(ROOT, "state", "dispatch.queue.jsonl")
+    title = None
+    try:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if (rec.get("task_id") == tid
+                        and (rec.get("title") or "").strip()
+                        and rec["title"].strip() != tid):
+                    title = rec["title"]
+    except OSError:
+        return None
+    return title
+
+
 def _result_thread_for(state: dict, tid: str, req_msg: dict) -> str | None:
     """원 요청 메시지에 결과 스레드를 확보한다. 이미 있으면 그 id 를, 없으면 만든다."""
     rthreads = state.setdefault("result_threads", {})
@@ -579,7 +654,19 @@ def _result_thread_for(state: dict, tid: str, req_msg: dict) -> str | None:
         rthreads.pop(tid, None)
     if not req_msg.get("message_id") or req_msg["message_id"] in ("0", 0):
         return None
-    name = f"결과 {tid}"[:100]
+    # 스레드 이름 = 요청 주제(task_id 가 아니라). 후보를 앞에서부터 시도해 되면 멈춘다.
+    # ① 요청 메타의 title(원문 첫 줄 — _ingest 가 등록) ② 디스코드 원 메시지 본문
+    # ③ dispatch.queue.jsonl 의 task title ④ `결과 {tid}` 폴백.
+    req_title = (req_msg.get("title") or "").strip()
+    if not req_title:
+        code, m = api("GET",
+                      f"/channels/{req_msg['channel_id']}/messages/{req_msg['message_id']}")
+        if code == 200 and isinstance(m, dict):
+            content = (m.get("content") or "").strip()
+            if content:
+                req_title = content.splitlines()[0]
+    task_title = _task_title_from_queue(tid)
+    name = _result_thread_name(tid, req_title, task_title)
     code, th = api("POST",
                    f"/channels/{req_msg['channel_id']}/messages/{req_msg['message_id']}/threads",
                    {"name": name, "auto_archive_duration": 10080})
