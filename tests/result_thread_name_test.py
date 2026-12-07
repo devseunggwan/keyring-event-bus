@@ -99,7 +99,13 @@ check("E 느낌표 유지(길면 첫 문장)", "빨리 처리해 주세요 정�
       db._clean_thread_name(long_e))
 no_punct = "가" * 80
 check("E 문장경계 없으면 60자 절단", "가" * 60, db._clean_thread_name(no_punct))
-# limit 경계: 60자 정확히는 그대로, 61자는 60자로
+# 문장 경계가 없고 공백이 있으면 단어 중간에서 끊기지 않게 마지막 공백 앞에서 자른다.
+words = "너가 컨텍스트가 너무 많이 쌓이면 성능이 안좋으니까 토큰 총량을 정하고 일정량이 지나면 사이드 채팅을 새로 생성하고 인수인계를 해야합니다"
+cut_words = db._clean_thread_name(words)
+check("E 단어 경계 절단(공백 앞)", True,
+      len(cut_words) <= 60 and not cut_words.endswith("새로") and words.startswith(cut_words))
+check("E 단어 경계 절단 결과", "너가 컨텍스트가 너무 많이 쌓이면 성능이 안좋으니까 토큰 총량을 정하고 일정량이 지나면 사이드 채팅을", cut_words)
+# 60자 정확히는 그대로, 61자는 60자로
 check("E 60자 그대로", "나" * 60, db._clean_thread_name("나" * 60))
 check("E 61자 절단", "나" * 60, db._clean_thread_name("나" * 61))
 

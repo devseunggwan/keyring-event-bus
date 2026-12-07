@@ -587,7 +587,16 @@ def _clean_thread_name(raw: str, limit: int = 60) -> str:
         return ""
     if len(s) > limit:
         first = _SENTENCE_SPLIT_RE.split(s, maxsplit=1)[0].strip()
-        s = first if first and len(first) <= limit else s[:limit].rstrip()
+        if first and len(first) <= limit:
+            s = first
+        else:
+            # 문장 경계가 없으면 limit 에서 자르되, 단어(공백) 중간에서 끊기지 않게
+            # 마지막 공백 앞에서 자른다(공백이 너무 앞이면 그냥 limit 절단).
+            cut = s[:limit].rstrip()
+            sp = cut.rfind(" ")
+            if sp >= limit // 2:
+                cut = cut[:sp].rstrip()
+            s = cut
     return s
 
 
