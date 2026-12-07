@@ -76,6 +76,9 @@ check("B 원문 공백 → task 제목",
 # ---- C. 둘 다 없으면 폴백 ----
 check("C 둘 다 없음 → 폴백", "결과 req-1579", db._result_thread_name("req-1579", None, None))
 check("C 둘 다 공백 → 폴백", "결과 req-1579", db._result_thread_name("req-1579", "  ", "  "))
+# 후보가 task_id 그 자체면(dispatcher 의 synthetic title) 폴백으로 넘어간다.
+check("C 후보==tid → 폴백", "결과 req-1579", db._result_thread_name("req-1579", "req-1579", None))
+check("C task_title==tid → 폴백", "결과 req-1579", db._result_thread_name("req-1579", "", "req-1579"))
 
 # ---- D. 정리 규칙: 줄바꿈·멘션·공백 ----
 check("D 줄바꿈 접기", "첫 줄 둘째 줄", db._clean_thread_name("첫 줄\n둘째 줄"))
@@ -111,6 +114,15 @@ with open(os.path.join(tmpd, "state", "dispatch.queue.jsonl"), "w", encoding="ut
     f.write(json.dumps({"task_id": "req-1", "title": "갱신된 제목"}) + "\n")
 check("F 큐에서 찾기(마지막 우선)", "갱신된 제목", db._task_title_from_queue("req-1"))
 check("F 큐에 없으면 None", None, db._task_title_from_queue("req-없음"))
+# synthetic title(task_id 와 같음)은 무시 → 앞선 진짜 제목이 남는다.
+with open(os.path.join(tmpd, "state", "dispatch.queue.jsonl"), "w", encoding="utf-8") as f:
+    f.write(json.dumps({"task_id": "req-9", "title": "진짜 제목"}) + "\n")
+    f.write(json.dumps({"task_id": "req-9", "title": "req-9"}) + "\n")
+check("F synthetic title 무시", "진짜 제목", db._task_title_from_queue("req-9"))
+# synthetic title 만 있으면 None(폴백으로).
+with open(os.path.join(tmpd, "state", "dispatch.queue.jsonl"), "w", encoding="utf-8") as f:
+    f.write(json.dumps({"task_id": "req-8", "title": "req-8"}) + "\n")
+check("F synthetic 만 있으면 None", None, db._task_title_from_queue("req-8"))
 os.remove(os.path.join(tmpd, "state", "dispatch.queue.jsonl"))
 check("F 파일 없으면 None", None, db._task_title_from_queue("req-1"))
 db.ROOT = old_root

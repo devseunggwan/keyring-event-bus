@@ -600,7 +600,9 @@ def _result_thread_name(tid: str, req_title: str | None,
     """
     for raw in (req_title, task_title):
         name = _clean_thread_name(raw or "", limit)
-        if name:
+        # 후보가 task_id 그 자체면 제목이 아니라 폴백 신호다(dispatcher 가 title 없는
+        # task 의 title 을 task_id 로 채운다). 그런 값은 건너뛰고 다음 후보로.
+        if name and name != tid:
             return name
     return f"결과 {tid}"[:limit]
 
@@ -622,7 +624,9 @@ def _task_title_from_queue(tid: str) -> str | None:
                     rec = json.loads(line)
                 except (ValueError, TypeError):
                     continue
-                if rec.get("task_id") == tid and (rec.get("title") or "").strip():
+                if (rec.get("task_id") == tid
+                        and (rec.get("title") or "").strip()
+                        and rec["title"].strip() != tid):
                     title = rec["title"]
     except OSError:
         return None
