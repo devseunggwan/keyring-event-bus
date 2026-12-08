@@ -199,5 +199,41 @@ ok("L 필드 25개 전부 실림",
 ok("L 각 메시지에 footer", all(m[-1].get("footer", {}).get("text") == db.RESULT_FOOTER_TEXT
                               for m in lmsgs))
 
+# ---- M. 다음 행동이 1024자를 넘어도 끝을 버리지 않고 이어 필드로(CodeRabbit #1) ----
+long_next = ("가" * 1024) + "; submit for approval"
+mfields = db._build_result_fields({"next_action": long_next}, {}, False)
+joined = "".join(f["value"] for f in mfields)
+ok("M 긴 다음 행동 끝 보존", joined.endswith("submit for approval"), joined[-30:])
+ok("M 모든 필드 1024자 이하", all(len(f["value"]) <= db.EMBED_FIELD_VALUE_LIMIT for f in mfields))
+ok("M 이어 필드 이름", any(f["name"] == "다음 행동 (2)" for f in mfields))
+short_fields = db._build_result_fields({"next_action": "짧은 행동"}, {}, False)
+ok("M 짧은 행동은 한 필드", len(short_fields) == 1)
+
+# ---- N. 코드펜스 안 ```example 꼬리 글은 닫는 울타리가 아니다(CodeRabbit #11) ----
+fence_example = "```\ncode line\n```example\n| a | b |\n| c | d |"
+fmt = db._format_summary(fence_example)
+# 꼬리 글 울타리를 닫는 것으로 오판하지 않아, 내부 파이프 줄에 새 펜스를 끼워 넣지 않는다.
+ok("N 꼬리 글 울타리 오판 없음(원문 보존)", fmt == fence_example, repr(fmt))
+
+# ---- O. 코드펜스 상태가 청크마다 이월된다(CodeRabbit #6) ----
+fence_body = "```\n" + ("x" * 9000) + "\n```"
+chunks = db._split_text_on_boundary(fence_body, 200)
+ok("O 청크 3개 이상", len(chunks) >= 3, len(chunks))
+ok("O 첫 청크 닫는 울타리", chunks[0].rstrip().endswith("```"))
+ok("O 둘째 청크 여는 울타리", chunks[1].lstrip().startswith("```"), repr(chunks[1][:10]))
+# 모든 청크가 균형 잡힌 펜스를 가져야 한다(열고 닫음 짝수).
+for ci, c in enumerate(chunks):
+    ok(f"O 청크{ci} 펜스 짝수", c.count("```") % 2 == 0, c.count("```"))
+
+# ---- P. 오버플로 트림이 글자를 잃거나 중복시키지 않는다(CodeRabbit #3) ----
+trim_src = "```\n" + ("A" * 4088) + "ABCDWXYZ"
+tchunks = db._split_text_on_boundary(trim_src, 4096)
+ok("P 모든 청크 4096자 이하", all(len(c) <= 4096 for c in tchunks), [len(c) for c in tchunks])
+# 원문 글자(A~Z, 개행 제외)가 순서대로 보존되어야 한다.
+orig_body = trim_src.replace("```", "").replace("\n", "")
+joined_body = "".join(c.replace("```", "").replace("\n", "") for c in tchunks)
+ok("P 글자 보존(중복·유실 없음)", joined_body == orig_body,
+   f"orig={len(orig_body)} got={len(joined_body)}")
+
 print(f"\n{pass_n} passed, {fail_n} failed")
 sys.exit(1 if fail_n else 0)

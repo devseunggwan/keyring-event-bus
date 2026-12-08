@@ -123,6 +123,36 @@ def api_interaction(interaction_id: str, token: str, body: dict) -> tuple[int, d
     return int(code or 0), data
 
 
+# 429 레이트리밋 재시도: 한 번의 폴 루프 안에서 retry_after 만큼만 짧게 기다린다.
+# 그보다 길면 재시도하지 않고 마지막 (429, body) 를 돌려줘 호출부가 '재시도 가능'으로 남긴다.
+RATE_LIMIT_MAX_WAIT_SECS = 15.0
+
+
+def _post_with_retry(path: str, body: dict) -> tuple[int, dict | list | None, bool]:
+    """POST 한 번. 429 면 retry_after 만큼 기다려 재시도한다.
+
+    반환: (code, data, rate_limited)
+      rate_limited=True 는 '재시도해야 하지만 이번 폴에서 못 끝냄'을 뜻한다
+      (retry_after 가 너무 길어 다음 폴로 미뤄야 하는 경우).
+    """
+    code, data = api("POST", path, body)
+    if code != 429:
+        return code, data, False
+    # retry_after 는 초 단위 실수일 수 있다(Discord).
+    wait = 1.0
+    try:
+        ra = (data or {}).get("retry_after") if isinstance(data, dict) else None
+        if ra is not None:
+            wait = float(ra)
+    except (TypeError, ValueError):
+        wait = 1.0
+    if wait > RATE_LIMIT_MAX_WAIT_SECS:
+        return code, data, True
+    time.sleep(max(0.0, wait))
+    code, data = api("POST", path, body)
+    return code, data, (code == 429)
+
+
 # ---------------------------------------------------------------- state
 
 def load_state() -> dict:
@@ -690,7 +720,8 @@ def _result_embed_title(tid: str, req_title: str | None,
     return f"{icon} 요청 처리 결과"
 
 
-_PIPE_FENCE_RE = re.compile(r"^```")
+_FENCE_OPEN_RE = re.compile(r"^\s*```")   # 여는 울타리(```python 처럼 info string 허용)
+_FENCE_CLOSE_RE = re.compile(r"^\s*```+\s*$")  # 닫는 울타리: 뒤에 공백만 와야 한다
 
 
 def _format_summary(summary: str) -> str:
@@ -700,6 +731,10 @@ def _format_summary(summary: str) -> str:
     모바일에서 줄바꿈이 지저분하게 깨진다. 그런 묶음(2줄 이상, 각 줄 파이프 2개 이상)은
     코드블록으로 감싸 고정폭으로 정렬한다. 파이프를 `\\n` 으로 바꾸지는 않는다(표가
     깨질 위험). 한 줄짜리 파이프 줄은 손대지 않는다.
+
+    울타리 판정: 닫는 울타리는 **뒤에 공백만 오는** ```` ``` ```` 줄만 인정한다.
+    코드블록 안의 ```` ```example ```` 처럼 꼬리 글이 붙은 줄은 닫는 울타리가 아니므로
+    상태를 바꾸지 않는다(내부 줄에 울타리를 끼워 넣던 버그 방지).
     """
     text = (summary or "").replace("\r", "")
     lines = text.split("\n")
@@ -707,14 +742,20 @@ def _format_summary(summary: str) -> str:
     i = 0
     in_fence = False
     while i < len(lines):
-        stripped = lines[i].strip()
-        # 이미 코드블록 안이면 파이프 줄도 그대로 둔다(울타리 중복 방지).
-        if stripped.startswith("```"):
-            in_fence = not in_fence
-            out.append(lines[i])
+        line = lines[i]
+        if not in_fence and _FENCE_OPEN_RE.match(line):
+            in_fence = True
+            out.append(line)
             i += 1
             continue
-        if not in_fence and lines[i].count("|") >= 2:
+        if in_fence:
+            # 코드블록 안: 닫는 울타리(뒤 공백만)일 때만 상태를 내린다.
+            if _FENCE_CLOSE_RE.match(line):
+                in_fence = False
+            out.append(line)  # 내부 줄은 그대로 둔다(파이프 줄도 손대지 않음).
+            i += 1
+            continue
+        if lines[i].count("|") >= 2:
             j = i
             run = []
             while (j < len(lines) and lines[j].count("|") >= 2
@@ -733,7 +774,15 @@ def _format_summary(summary: str) -> str:
 
 
 def _split_text_on_boundary(text: str, limit: int) -> list[str]:
-    """긴 본문을 문단 → 줄 → 문장 → 단어 경계에서 자르되 코드울타리 길이를 포함한다."""
+    """긴 본문을 문단 → 줄 → 문장 → 단어 경계에서 자르되 코드울타리 길이를 포함한다.
+
+    코드펜스 상태는 **청크마다 이월**한다: 들어온 상태(reopen)와 이 청크 안의 원본
+    울타리 수를 XOR 해 다음 청크의 열림 상태를 구한다. 그래서 펜스 안에서 시작한
+    청크에 원본 울타리가 하나도 없어도 다음 청크도 계속 열린 채로 이어진다.
+
+    닫는 울타리 4자를 미리 예약해 piece 가 limit 을 넘지 않게 하고, 만에 하나 넘으면
+    **원본 rest** 를 새 cut 으로 다시 잘라 글자를 잃거나 중복시키지 않는다.
+    """
     text = (text or "").strip()
     if not text:
         return []
@@ -744,14 +793,14 @@ def _split_text_on_boundary(text: str, limit: int) -> list[str]:
     reopen = False
     while rest:
         prefix = "```\n" if reopen else ""
-        budget = limit - len(prefix)
+        # 닫는 울타리 4자("```\n")를 항상 예약해 piece 가 limit 을 넘지 않게 한다.
+        budget = limit - len(prefix) - 4
+        if budget < 16:
+            budget = max(8, limit - len(prefix) - 4)
         if len(rest) <= budget:
             cut = len(rest)
         else:
             window = rest[:budget]
-            # Reserve room for a closing fence before choosing the boundary.
-            if window.count("```") % 2 == 1:
-                window = window[:-4] if len(window) >= 4 else ""
             cut = window.rfind("\n\n")
             if cut < budget // 2:
                 cut = window.rfind("\n")
@@ -765,21 +814,30 @@ def _split_text_on_boundary(text: str, limit: int) -> list[str]:
             if cut < budget // 2:
                 cut = len(window)
             if cut <= 0:
-                cut = min(len(rest), budget - 4)
-        raw = rest[:cut].rstrip()
-        if not raw:
-            raw = rest[:max(1, budget - 4)]
-            cut = len(raw)
-        rest = rest[cut:].lstrip()
-        opens_next = raw.count("```") % 2 == 1
+                cut = budget
+        # cut 이 백틱 묶음(```) 한가운데를 가르면 그 묶음 앞으로 물린다(펜스 오판 방지).
+        if 0 < cut < len(rest) and rest[cut] == "`":
+            k = cut
+            while k > 0 and rest[k - 1] == "`":
+                k -= 1
+            e = cut
+            while e < len(rest) and rest[e] == "`":
+                e += 1
+            if e - k >= 3:
+                cut = k
+        chunk = rest[:cut]
+        raw = chunk.rstrip()
+        opens_next = reopen ^ (raw.count("```") % 2 == 1)
         piece = prefix + raw + ("\n```" if opens_next else "")
-        # Defensive trim: wrappers must never push the payload over Discord's limit.
+        # 방어: 어떤 이유로든 limit 을 넘으면 원본 rest 를 새 cut 으로 다시 자른다.
         if len(piece) > limit:
             overflow = len(piece) - limit
-            raw = raw[:-overflow].rstrip()
+            cut = max(0, cut - overflow)
+            raw = rest[:cut].rstrip()
+            opens_next = reopen ^ (raw.count("```") % 2 == 1)
             piece = prefix + raw + ("\n```" if opens_next else "")
-            rest = raw[-overflow:] + rest
         parts.append(piece)
+        rest = rest[cut:].lstrip()
         reopen = opens_next
     return parts
 
@@ -800,8 +858,9 @@ def _build_result_embeds(status: str | None, needs_user: bool, title: str,
     chunks = _split_text_on_boundary(_format_summary(body), EMBED_DESC_LIMIT) or [""]
     stamp = ts or datetime.now(timezone.utc).isoformat()
 
-    # footer·timestamp 도 한 메시지의 6000자 합계에 들어가므로 먼저 떼어 둔다.
-    reserved = len(RESULT_FOOTER_TEXT) + len(stamp)
+    # footer 는 한 메시지의 6000자 합계에 들어가므로 예산에서 뺀다. timestamp 는
+    # Discord 합계에 포함되지 않으므로 예산에 넣지 않는다(넣으면 불필요하게 메시지가 갈라짐).
+    reserved = len(RESULT_FOOTER_TEXT)
     budget = EMBED_TOTAL_LIMIT - reserved
 
     # 임베드 한 장의 글자 수(title+description+fields). footer 는 따로 센다.
@@ -863,8 +922,41 @@ def _build_result_embeds(status: str | None, needs_user: bool, title: str,
     return messages
 
 
+def _chunk_field_value(value: str, limit: int) -> list[str]:
+    """필드 value 를 limit 이하 조각들로 자른다(끝을 버리지 않는다).
+
+    가능하면 줄/문장/단어 경계에서 자르고, 경계가 없으면 단단히 자른다.
+    """
+    value = value or ""
+    if len(value) <= limit:
+        return [value]
+    out: list[str] = []
+    rest = value
+    while len(rest) > limit:
+        window = rest[:limit]
+        cut = window.rfind("\n")
+        if cut < limit // 2:
+            cut = -1
+            for m in re.finditer(r"[.!?。！？][\s\"')\]]", window):
+                if m.end() >= limit // 2:
+                    cut = m.end()
+        if cut < limit // 2:
+            cut = window.rfind(" ")
+        if cut < limit // 2:
+            cut = limit
+        out.append(rest[:cut])
+        rest = rest[cut:].lstrip()
+    if rest:
+        out.append(rest)
+    return out
+
+
 def _build_result_fields(res: dict, meta: dict, is_suffix: bool) -> list[dict]:
-    """결과에서 구조화 필드를 뽑는다(순수). 본문에 task_id 를 넣지 않기 위한 자리."""
+    """결과에서 구조화 필드를 뽑는다(순수). 본문에 task_id 를 넣지 않기 위한 자리.
+
+    다음 행동이 필드 한도(1024자)를 넘으면 **끝을 버리지 않고** 이어지는 필드
+    ("다음 행동 (2)", …)로 나눈다. 짧은 값은 한 필드 그대로.
+    """
     fields: list[dict] = []
     if is_suffix:
         parent_title = _clean_thread_name(meta.get("title") or "", EMBED_FIELD_VALUE_LIMIT)
@@ -879,8 +971,10 @@ def _build_result_fields(res: dict, meta: dict, is_suffix: bool) -> list[dict]:
             nxt = str(nxt)
     nxt = nxt.strip()
     if nxt:
-        fields.append({"name": "다음 행동",
-                       "value": nxt[:EMBED_FIELD_VALUE_LIMIT], "inline": False})
+        pieces = _chunk_field_value(nxt, EMBED_FIELD_VALUE_LIMIT)
+        for idx, piece in enumerate(pieces):
+            name = "다음 행동" if idx == 0 else f"다음 행동 ({idx + 1})"
+            fields.append({"name": name, "value": piece, "inline": False})
     return fields[:25]
 
 
@@ -1130,50 +1224,82 @@ def _reply_result_sync(state: dict) -> None:
 
         sent_first = None
         sent_ids: list[str] = []
+        retained = False   # 삭제 실패로 남은 조각을 추적으로 유지(평문 폴백 금지, #10)
+        retryable = False  # 이번 폴에서 전달을 못 끝냄(429/5xx) → 오프셋 전진 보류(#4)
         if messages:
             failed_post = False
             for mi, embeds in enumerate(messages):
+                # 확인 버튼은 조각을 다 올린 뒤 첫 메시지에 PATCH 로 붙인다(#2):
+                # 게시 도중 클릭이 와도 result_msgs 가 이미 완전한 묶음을 갖고 있다.
                 payload = {"embeds": embeds, "allowed_mentions": {"parse": []}}
-                if mi == 0 and components:
-                    payload["components"] = components
                 if mi == 0 and ref:
                     payload["message_reference"] = ref
-                mcode, mmsg = api("POST", f"/channels/{target_ch}/messages", payload)
+                mcode, mmsg, rl = _post_with_retry(f"/channels/{target_ch}/messages", payload)
                 print(f"replied result {tid} -> {mcode} (thread {target_ch}, embed msg {mi})", flush=True)
                 if mcode not in (200, 201) or not isinstance(mmsg, dict) or not mmsg.get("id"):
                     failed_post = True
+                    retryable = rl or mcode == 429 or (isinstance(mcode, int) and mcode >= 500)
                     break
                 sent_ids.append(str(mmsg["id"]))
                 if mi == 0:
                     sent_first = mmsg
             if failed_post:
-                # 평문 폴백 전에 이미 전송한 조각을 되돌린다. 삭제가 하나라도 실패하면
-                # 동일 내용을 중복 게시하지 않고, 살아 있는 조각을 추적으로 남긴다.
-                survivors: list[str] = []
-                for mid in sent_ids:
+                # 평문 폴백 전에 이미 전송한 조각을 되돌린다.
+                # #7: 이어지는 조각(continuation)을 **먼저** 지운다. 이어지는 조각 중
+                # 하나라도 못 지우면, 버튼·추적이 실릴 첫 메시지는 **남겨** 둔다(고아가 된
+                # 버튼 없는 조각만 남는 상황 방지). 모두 지울 수 있으면 첫 메시지까지 지우고
+                # 평문으로 폴백한다.
+                first_id = sent_ids[0] if sent_ids else None
+                cont_ids = sent_ids[1:]
+                failed_conts: list[str] = []
+                for mid in cont_ids:
                     dcode, _ = api("DELETE", f"/channels/{target_ch}/messages/{mid}")
                     if dcode not in (200, 204, 404):
-                        survivors.append(mid)
-                if survivors:
+                        failed_conts.append(mid)
+                if failed_conts:
+                    # 이어지는 조각 일부가 남았다 → 첫 메시지를 보존해 버튼·추적을 살린다.
+                    survivors = ([first_id] if first_id else []) + failed_conts
                     print(f"partial result retained {tid}: messages={survivors}; no plaintext fallback", flush=True)
+                    retained = True
                     sent_ids = survivors
                     sent_first = {"id": survivors[0]}
                     messages = []
                 else:
-                    messages = None
-                    sent_first = None
+                    # 이어지는 조각은 모두 지웠다 → 첫 메시지도 지우고 평문 폴백.
+                    if first_id:
+                        dcode, _ = api("DELETE", f"/channels/{target_ch}/messages/{first_id}")
+                        if dcode not in (200, 204, 404):
+                            # 첫 메시지가 안 지워졌다 → 그것을 추적으로 유지(버튼은 이후 부착).
+                            print(f"partial result retained {tid}: messages={[first_id]}; no plaintext fallback", flush=True)
+                            retained = True
+                            sent_ids = [first_id]
+                            sent_first = {"id": first_id}
+                            messages = []
+                    if not retained:
+                        messages = None
+                        sent_first = None
 
-        if not messages:
+        if not messages and not retained:
             content = _result_plaintext_fallback(tid, status, summary, matched_key, is_suffix)
             payload = {"content": content[:1900], "allowed_mentions": {"parse": []}}
-            if components:
-                payload["components"] = components
             if ref:
                 payload["message_reference"] = ref
-            code, msg = api("POST", f"/channels/{target_ch}/messages", payload)
+            code, msg, rl = _post_with_retry(f"/channels/{target_ch}/messages", payload)
             print(f"replied result {tid} -> {code} (thread {target_ch}, plaintext fallback)", flush=True)
-            sent_first = msg if code in (200, 201) else None
-            sent_ids = [str(msg["id"])] if isinstance(msg, dict) and msg.get("id") else []
+            if code in (200, 201) and isinstance(msg, dict) and msg.get("id"):
+                sent_first = msg
+                sent_ids = [str(msg["id"])]
+            else:
+                sent_first = None
+                sent_ids = []
+                retryable = retryable or rl or code == 429 or (isinstance(code, int) and code >= 500)
+
+        # 일시적 실패(레이트리밋·5xx)로 아무것도 못 남겼으면 오프셋을 전진시키지 않고
+        # 다음 폴에서 재시도한다(조용한 유실 방지, #4). 영구 실패(4xx 등)는 전진한다.
+        if sent_first is None and retryable:
+            print(f"result {tid}: delivery deferred (transient failure), will retry next poll", flush=True)
+            save_state(state)
+            continue
 
         if sent_first is not None:
             replied.append(key)
@@ -1186,6 +1312,13 @@ def _reply_result_sync(state: dict) -> None:
                     rm["thread_id"] = target_ch
                 # 버튼 custom_id 로 키를 잡는다 → 클릭 핸들러가 정확히 찾는다(#5/#6).
                 state.setdefault("result_msgs", {})[button_cid] = rm
+                save_state(state)
+                # 추적을 저장한 뒤에야 첫 메시지에 확인 버튼을 붙인다(#2). 게시 도중
+                # 클릭이 와도 핸들러가 완전한 묶음을 보고 모든 조각을 지울 수 있다.
+                if components:
+                    pcode, _ = api("PATCH", f"/channels/{target_ch}/messages/{sent_first['id']}",
+                                   {"components": components})
+                    print(f"result confirm button attached {tid} -> {pcode}", flush=True)
             # 질문 스레드에 결과를 답장했으면, 그제야 스레드 정리 시각을 잡는다(결과 답장 후 정리).
             # 단 **답한 질문에만**. 미답변 질문에 cleanup_due 를 잡으면 cleanup_threads 가
             # 답변 전엔 스킵하다가, 5분 뒤 도착한 후속 결과가 마감 경과로 버려지고 스레드는
@@ -1673,12 +1806,36 @@ class Bridge:
                         for t, th in list(self.state.get("result_threads", {}).items()):
                             if th == rm["thread_id"]:
                                 self.state["result_threads"].pop(t, None)
+                        self.state.get("result_msgs", {}).pop(cid, None)
                     else:
-                        ids = rm.get("message_ids") or [rm["message_id"]]
+                        # #8: 이어지는 조각을 먼저 지운다. 실패한 id 는 남겨 재시도 가능하게
+                        # 하고, 모두 지워진 뒤에야 버튼이 실린 첫 메시지를 지운다. 404 는 이미
+                        # 지워진 것으로 본다(재시도가 끝까지 갈 수 있게).
+                        first_id = rm.get("message_id")
+                        ids = rm.get("message_ids") or [first_id]
+                        failed: list[str] = []
                         for mid in ids:
+                            if mid == first_id:
+                                continue
                             code, _ = api("DELETE", f"/channels/{rm['channel_id']}/messages/{mid}")
                             print(f"result ack delete {mid} -> {code}", flush=True)
-                    self.state.get("result_msgs", {}).pop(cid, None)
+                            if code not in (200, 204, 404):
+                                failed.append(mid)
+                        if failed:
+                            # 이어지는 조각 일부가 남았다 → 첫 메시지(버튼)는 남겨 재시도.
+                            rm["message_ids"] = ([first_id] if first_id else []) + failed
+                            print(f"result ack: kept button, retry needed for {failed}", flush=True)
+                        else:
+                            first_ok = True
+                            if first_id:
+                                code, _ = api("DELETE", f"/channels/{rm['channel_id']}/messages/{first_id}")
+                                print(f"result ack delete {first_id} -> {code}", flush=True)
+                                if code not in (200, 204, 404):
+                                    first_ok = False
+                                    rm["message_ids"] = [first_id]
+                                    print(f"result ack: first message delete failed, retryable {first_id}", flush=True)
+                            if first_ok:
+                                self.state.get("result_msgs", {}).pop(cid, None)
                     save_state(self.state)
                 else:
                     # 추적 항목이 evicted 됐어도 버튼은 동작해야 한다(#8).
@@ -1959,6 +2116,46 @@ class Bridge:
         print(f"request from discord {mid} -> task {task_id}", flush=True)
         return True
 
+    def _recent_thread_messages(self, thread_id: str) -> list[dict]:
+        """스레드의 최근 메시지를 복구 지점(watermark)까지 거꾸로 페이징해 모은다(#12).
+
+        결과가 길면 여러 봇 메시지가 사용자 후속 글을 최신 10개 창 밖으로 밀어낸다.
+        마지막으로 회수한 지점을 `result_sweep_watermark` 에 저장해 두고, 그 지점에
+        닿을 때까지 `before` 로 거꾸로 읽어 빠짐없이 회수한다. 결과는 시간 오름차순
+        (오래된 → 최신)으로 돌려준다. 폭주 방지로 최대 50페이지(페이지당 100)까지만 본다.
+        워터마크가 없으면(스레드를 처음 봄) 최근 몇 페이지까지만 본다.
+        """
+        watermarks = self.state.setdefault("result_sweep_watermark", {})
+        wm = watermarks.get(thread_id)  # 이 id 보다 오래된 것은 이미 봤다.
+        collected: list[dict] = []
+        before = None
+        pages = 0
+        reached = False
+        while pages < 50:
+            q = f"/channels/{thread_id}/messages?limit=100"
+            if before:
+                q += f"&before={before}"
+            tc, tmsgs = api("GET", q)
+            if tc != 200 or not isinstance(tmsgs, list) or not tmsgs:
+                break
+            pages += 1
+            for m in tmsgs:
+                mid = m.get("id")
+                if wm and mid == wm:
+                    reached = True
+                    break
+                collected.append(m)
+            if reached:
+                break
+            if len(tmsgs) < 100:
+                break  # 더 오래된 메시지 없음
+            before = tmsgs[-1].get("id")  # 이 페이지에서 가장 오래된 것의 before 로 계속
+        # 다음 회수를 위해 이번에 본 가장 최신 id 를 워터마크로 저장(첫 페이지 첫 항목).
+        if collected:
+            watermarks[thread_id] = collected[0].get("id")
+        collected.reverse()  # 오래된 것부터 처리하도록
+        return collected
+
     def sweep_channel(self) -> None:
         """게이트웨이가 놓친 메시지를 REST 로 주워온다(백업 입구)."""
         ch = self.state.get("channel_id")
@@ -2002,9 +2199,11 @@ class Bridge:
                     self._handle_thread_reply(tid, m.get("id"), text)
                     break
         # 3) 결과/작업 스레드: 게이트웨이가 놓친 사용자 후속 글 회수(백업)
+        #    결과가 여러 메시지로 길게 올라가면 사용자 후속 글이 최신 10개 창 밖으로
+        #    밀려날 수 있다(#12). 저장된 복구 지점(watermark)까지 거꾸로 페이징해 회수한다.
         for th in list((self.state.get("result_threads") or {}).values()):
-            tc, tmsgs = api("GET", f"/channels/{th}/messages?limit=10")
-            if tc != 200 or not isinstance(tmsgs, list):
+            tmsgs = self._recent_thread_messages(th)
+            if not tmsgs:
                 continue
             for m in reversed(tmsgs):
                 a = m.get("author") or {}
@@ -2017,6 +2216,7 @@ class Bridge:
                 if mid in (self.state.get("seen_messages") or []):
                     continue
                 self._ingest_thread(th, mid, text)
+        save_state(self.state)  # 워터마크(result_sweep_watermark) 저장
 
     # --- main loop
     async def run(self) -> None:
