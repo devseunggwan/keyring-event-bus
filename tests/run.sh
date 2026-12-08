@@ -36,6 +36,9 @@ python3 tests/status_vocab_test.py || fail=1
 echo "== audit_missing_questions request-judgement regression (pure, no broker)"
 python3 tests/audit_missing_questions_test.py || fail=1
 
+echo "== button + consume resilience (pure, no broker)"
+python3 tests/button_and_consume_test.py || fail=1
+
 echo "== record_dispatch status-on-dispatch + detection alive (no broker)"
 bash tests/record_dispatch_status_test.sh || fail=1
 
