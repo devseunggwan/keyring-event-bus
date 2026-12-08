@@ -888,7 +888,17 @@ def _reply_result_sync(state: dict) -> None:
         payload = {"content": content[:1900], "components": components,
                    "allowed_mentions": {"parse": []}}
         if not target_ch:
-            # 스레드 생성 불가(원 메시지 없음 등) → 원 요청 메시지 답장으로 폴백
+            if thread_q_meta is not None:
+                # 질문 결과는 절대 질문 스레드로 되돌리지 않는다(5분 뒤 스레드째 삭제 →
+                # 버튼 소멸). 부모 채널도 못 찾았으면 그냥 스킵하고 로그만(다음 폴링 재시도).
+                print(f"skip result reply {tid}: no parent channel for question {matched_key} "
+                      f"(refuse to post button into disposable thread)", flush=True)
+                replied.append(key)
+                state["replied_results"] = replied[-500:]
+                offs[part] = nxt
+                save_state(state)
+                continue
+            # 일반 요청: 스레드 생성 불가(원 메시지 없음 등) → 원 요청 메시지 답장으로 폴백
             target_ch = meta.get("channel_id")
             if meta.get("message_id"):
                 payload["message_reference"] = {"message_id": meta["message_id"], "fail_if_not_exists": False}

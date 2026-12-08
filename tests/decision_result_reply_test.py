@@ -126,19 +126,23 @@ def stub_run(state, results, now):
 
 NOW = 1_800_000_000
 
-# ---- C. 결정 질문 결과 → 그 스레드에 답장 + cleanup_due 세팅 ----
+# ---- C. 결정 질문 결과 → 부모 채널에 답장(버튼 생존) + cleanup_due 세팅 ----
+# 결과 메시지(확인 버튼)는 질문 스레드가 아니라 부모 채널로 간다 — 질문 스레드는 5분 뒤
+# 삭제되어 버튼이 함께 사라지기 때문. 스레드 cleanup_due 규칙은 그대로 유지된다.
 stateC = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
+          "channel_id": "PARENT-CH",
           "questions": {"req-recover-interval": {
               "task_id": "req-recover-interval", "thread_id": "t-thread",
+              "parent_id": "PARENT-CH",
               "channel_id": "t-thread", "message_id": "q1", "num": 100047,
               "title": "복구 주기", "answered": True, "cleaned": False,
               "result_pending": True, "hold_until": NOW + 1800}}}
 posts, stateC = stub_run(stateC, [{"task_id": "req-recover-interval", "status": "done",
                                    "summary": "주기 C 유지로 확정"}], NOW)
-check("C replied to question thread", "t-thread",
+check("C replied to parent channel (button survives)", "PARENT-CH",
       posts[0]["path"].split("/channels/")[1].split("/messages")[0] if posts else None)
 q = stateC["questions"]["req-recover-interval"]
-check("C cleanup_due set after reply", NOW + db.THREAD_CLEANUP_SECS, q.get("cleanup_due"))
+check("C thread cleanup_due set after reply", NOW + db.THREAD_CLEANUP_SECS, q.get("cleanup_due"))
 check("C result_pending cleared", False, q.get("result_pending"))
 check("C replied_results recorded", True, "0:0" in stateC["replied_results"])
 
@@ -197,35 +201,40 @@ finally:
 
 # ---- H. 같은 task_id 질문 여럿: 정리된 옛 질문 말고 살아있는 질문 스레드로 ----
 stH = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
+       "channel_id": "PARENT-H",
        "questions": {
            "req-T-dp1": {"task_id": "req-T", "thread_id": "t-old", "channel_id": "t-old",
                          "message_id": "q-old", "num": 1, "title": "old", "answered": True,
                          "cleaned": True, "created_at": 100},
-           "req-T-dp2": {"task_id": "req-T", "thread_id": "t-live", "channel_id": "t-live",
-                         "message_id": "q-live", "num": 2, "title": "live", "answered": True,
-                         "cleaned": False, "created_at": 200}}}
+           "req-T-dp2": {"task_id": "req-T", "thread_id": "t-live", "parent_id": "PARENT-H",
+                         "channel_id": "t-live", "message_id": "q-live", "num": 2,
+                         "title": "live", "answered": True, "cleaned": False, "created_at": 200}}}
 check("H resolve picks live question over cleaned", ("req-T-dp2", False, True),
       db._resolve_request(stH, "req-T", NOW))
 posts, stH = stub_run(stH, [{"task_id": "req-T", "status": "done", "summary": "s"}], NOW)
-check("H replied to live question thread", "t-live",
+check("H replied to parent channel (button survives)", "PARENT-H",
       posts[0]["path"].split("/channels/")[1].split("/messages")[0] if posts else None)
 
 # ---- I. 접두사 없는 request_id 질문 결과도 답장된다 ----
 stI = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
+       "channel_id": "PARENT-I",
        "questions": {"plain-q-1": {"task_id": "plain-task", "thread_id": "t-plain",
+                                   "parent_id": "PARENT-I",
                                    "channel_id": "t-plain", "message_id": "q", "num": 3,
                                    "title": "plain", "answered": True, "cleaned": False}}}
 posts, stI = stub_run(stI, [{"task_id": "plain-q-1", "status": "done", "summary": "s"}], NOW)
-check("I non-prefixed question result replied", "t-plain",
+check("I non-prefixed question result replied to parent", "PARENT-I",
       posts[0]["path"].split("/channels/")[1].split("/messages")[0] if posts else None)
 
 # ---- J. 미답변 질문에 결과가 답장돼도 cleanup_due 를 잡지 않는다 ----
 stJ = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
-       "questions": {"req-U": {"task_id": "req-U", "thread_id": "t-unans", "channel_id": "t-unans",
+       "channel_id": "PARENT-J",
+       "questions": {"req-U": {"task_id": "req-U", "thread_id": "t-unans", "parent_id": "PARENT-J",
+                               "channel_id": "t-unans",
                                "message_id": "q", "num": 4, "title": "unanswered",
                                "answered": False, "cleaned": False}}}
 posts, stJ = stub_run(stJ, [{"task_id": "req-U", "status": "done", "summary": "s"}], NOW)
-check("J replied to unanswered question thread", "t-unans",
+check("J replied to parent channel (button survives)", "PARENT-J",
       posts[0]["path"].split("/channels/")[1].split("/messages")[0] if posts else None)
 check("J no cleanup_due set for unanswered", None, stJ["questions"]["req-U"].get("cleanup_due"))
 

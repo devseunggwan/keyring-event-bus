@@ -159,6 +159,17 @@ posts2, _ = stub_reply(stateC2, [{"task_id": "req-q2", "status": "done", "summar
 target2 = posts2[0]["path"].split("/channels/")[1].split("/messages")[0] if posts2 else None
 check("C2 falls back to state channel_id", "PARENT-2", target2)
 
+# ---- C3. 질문 결과인데 부모 채널도 없으면 스레드로 되돌리지 않고 스킵(오프셋 전진) ----
+stateC3 = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
+           "channel_id": None,  # 부모 채널 없음
+           "questions": {"req-q3": {
+               "task_id": "req-q3", "thread_id": "t3", "parent_id": None, "channel_id": "t3",
+               "message_id": "q3", "num": 9, "title": "질문3", "answered": True, "cleaned": False,
+               "result_pending": True, "hold_until": NOW + 1800}}}
+postsC3, stateC3 = stub_reply(stateC3, [{"task_id": "req-q3", "status": "done", "summary": "완료3"}], NOW)
+check("C3 refuses to post button into disposable thread", 0, len(postsC3))
+check("C3 offset advanced anyway", "0:1", f"0:{stateC3['result_offsets'].get('0')}")
+
 # ---- D. 비-JSON 레코드 뒤 정상 결과가 답장된다 ----
 stateD = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
           "channel_id": "PARENT-D",
