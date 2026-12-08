@@ -228,6 +228,21 @@ def partition_hw(topic: str) -> dict[str, int]:
         return {}
 
 
+def parse_res_cid(cid: str) -> tuple[str, int] | None:
+    """결과 확인 버튼 custom_id `res:<partition>:<offset>` 을 (partition, offset) 으로 푼다.
+    형식이 다르면 None. 버튼 custom_id 는 task_id 없이 (partition, offset) 만 담는다(#5)."""
+    if not isinstance(cid, str) or not cid.startswith("res:"):
+        return None
+    parts = cid.split(":")
+    if len(parts) != 3:
+        return None
+    _, part, off = parts
+    try:
+        return part, int(off)
+    except ValueError:
+        return None
+
+
 def consume_new(topic: str, offsets: dict) -> list[dict]:
     """offsets({partition: next_offset}) 이후의 레코드만 읽는다. 끝나지 않는 consume 을 피한다.
     오프셋은 건드리지 않는다(호출한 쪽이 처리 성공 뒤 advance 한다)."""
@@ -246,7 +261,19 @@ def consume_new(topic: str, offsets: dict) -> list[dict]:
                            env=dict(os.environ, RPK_BROKERS=BROKERS), timeout=20)
         for rec in _decode_stream(p.stdout.decode() or ""):
             val = rec.get("value")
-            rec["parsed"] = json.loads(val) if isinstance(val, str) else val
+            # 비-JSON 레코드 하나가 consume 전체를 막지 않게 한다(2026-12-07 사고 근본 수정).
+            # 파싱 실패 시 parsed=None 으로 두고 **레코드는 그대로 돌려준다** — 호출한 쪽이
+            # 오프셋을 전진시켜 브리지가 멈추지 않게 한다(다음 레코드부터 계속 처리).
+            if isinstance(val, str):
+                try:
+                    rec["parsed"] = json.loads(val)
+                except (ValueError, TypeError):
+                    rec["parsed"] = None
+                    rec["_bad_json"] = True
+                    print(f"skip non-JSON record {topic} p{part} "
+                          f"offset={rec.get('offset')} value={val[:60]!r}", flush=True)
+            else:
+                rec["parsed"] = val
             out.append(rec)
     return out
 
@@ -839,7 +866,12 @@ def _reply_result_sync(state: dict) -> None:
                 offs[part] = nxt
                 save_state(state)
                 continue
-            target_ch = q_meta["thread_id"]
+            # 결과(확인 버튼)는 **부모 채널**에 올린다. 질문 스레드는 답 후 THREAD_CLEANUP_SECS(5분)
+            # 뒤 통째로 삭제되므로, 그 안에 버튼을 두면 버튼이 스레드와 함께 사라져 누를 수 없다
+            # (실측: 승관님 "버튼을 눌려도 처리가 안 됩니다" — 결과가 질문 스레드 res:2:53 에
+            # 올라간 뒤 5분 뒤 스레드 삭제). 스레드 삭제 규칙은 그대로 두고, 결과 메시지만
+            # 버튼이 살아남는 부모 채널로 보낸다. thread_q_meta 는 유지해 cleanup_due 를 잡는다.
+            target_ch = state.get("channel_id") or q_meta.get("parent_id")
             thread_q_meta = q_meta
         elif from_questions:
             # 결정 질문인데 스레드가 없다(정리됨/옛 기록) → 답장할 곳이 없다. 로그만.
@@ -856,7 +888,17 @@ def _reply_result_sync(state: dict) -> None:
         payload = {"content": content[:1900], "components": components,
                    "allowed_mentions": {"parse": []}}
         if not target_ch:
-            # 스레드 생성 불가(원 메시지 없음 등) → 원 요청 메시지 답장으로 폴백
+            if thread_q_meta is not None:
+                # 질문 결과는 절대 질문 스레드로 되돌리지 않는다(5분 뒤 스레드째 삭제 →
+                # 버튼 소멸). 부모 채널도 못 찾았으면 그냥 스킵하고 로그만(다음 폴링 재시도).
+                print(f"skip result reply {tid}: no parent channel for question {matched_key} "
+                      f"(refuse to post button into disposable thread)", flush=True)
+                replied.append(key)
+                state["replied_results"] = replied[-500:]
+                offs[part] = nxt
+                save_state(state)
+                continue
+            # 일반 요청: 스레드 생성 불가(원 메시지 없음 등) → 원 요청 메시지 답장으로 폴백
             target_ch = meta.get("channel_id")
             if meta.get("message_id"):
                 payload["message_reference"] = {"message_id": meta["message_id"], "fail_if_not_exists": False}
@@ -1342,12 +1384,18 @@ class Bridge:
         iid, token = d.get("id"), d.get("token")
         data = d.get("data") or {}
         cid = data.get("custom_id") or ""
+        # 인터랙션이 실제로 도착했는지부터 남긴다. 이 줄이 없으면 "버튼이 안 먹힌다"가
+        # ①이벤트가 게이트웨이 끊김 사이에 유실 ②도착했는데 핸들러 실패 인지 구분이 안 된다.
+        print(f"interaction received type={itype} cid={cid[:40]!r}", flush=True)
 
         if itype == 3:  # MESSAGE_COMPONENT
             # 결과 확인 버튼: 누르면 그 결과 메시지를 지운다.
             if cid.startswith("res:"):
                 rm = self.state.get("result_msgs", {}).get(cid)
-                api_interaction(iid, token, {"type": 6})  # ACK
+                acode, _ = api_interaction(iid, token, {"type": 6})  # ACK
+                if acode not in (200, 204):
+                    # ACK 실패 = 디스코드 UI 에 "상호작용 실패"가 뜬다. 원인 추적용 로그.
+                    print(f"interaction ACK failed cid={cid} -> {acode}", flush=True)
                 if rm:
                     # 결과 스레드면 스레드 자체를 삭제, 아니면 메시지만 삭제.
                     if rm.get("thread_id"):
@@ -1704,6 +1752,9 @@ class Bridge:
     async def run(self) -> None:
         backoff = 3
         while True:
+            reason = "connect"          # 이번 연결이 끝난 이유(로그·계측용)
+            last_op = None              # 마지막으로 받은 게이트웨이 op
+            connected_at = time.time()
             try:
                 async with connect("wss://gateway.discord.gg/?v=10&encoding=json",
                                    proxy=PROXY, max_size=2 ** 24, open_timeout=30,
@@ -1723,6 +1774,7 @@ class Bridge:
                         async for raw in ws:
                             msg = json.loads(raw)
                             op = msg.get("op")
+                            last_op = op
                             if op == 0:
                                 self.seq = msg.get("s")
                                 t = msg.get("t")
@@ -1730,6 +1782,7 @@ class Bridge:
                                     self.session_id = (msg.get("d") or {}).get("session_id")
                                     self.bot_id = ((msg.get("d") or {}).get("user") or {}).get("id")
                                     print(f"READY bot {self.bot_id} session {self.session_id}", flush=True)
+                                    self._record_ready()
                                     backoff = 3
                                 elif t == "INTERACTION_CREATE":
                                     try:
@@ -1744,19 +1797,53 @@ class Bridge:
                             elif op == 11:
                                 pass
                             elif op == 7:
+                                reason = "reconnect_op7"
                                 print("gateway requested reconnect", flush=True)
                                 break
                             elif op == 9:
+                                reason = "invalid_session_op9"
                                 print("gateway invalid session", flush=True)
                                 self.session_id = None
                                 await asyncio.sleep(3)
                                 break
+                        else:
+                            # async for 가 예외 없이 끝남 = 서버가 소켓을 정상 종료
+                            reason = "closed_clean"
                     finally:
                         hb.cancel()
             except Exception as e:
-                print(f"gateway error: {type(e).__name__}: {e}", flush=True)
+                reason = f"exception:{type(e).__name__}"
+                print(f"gateway error: {type(e).__name__}: {e!r} "
+                      f"(reason={reason} last_op={last_op} seq={self.seq} "
+                      f"uptime={time.time() - connected_at:.0f}s)", flush=True)
+            else:
+                if reason in ("reconnect_op7", "invalid_session_op9", "closed_clean"):
+                    print(f"gateway loop ended: {reason} last_op={last_op} seq={self.seq} "
+                          f"uptime={time.time() - connected_at:.0f}s", flush=True)
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 60)
+
+    def _record_ready(self) -> None:
+        """시간당 READY(재연결) 횟수를 파일에 남겨 패턴을 본다."""
+        try:
+            now = datetime.now(KST)
+            bucket = now.strftime("%Y-%m-%d %H")
+            path = os.path.join(ROOT, "state", "gateway_ready_counts.json")
+            try:
+                with open(path) as f:
+                    counts = json.load(f)
+            except Exception:
+                counts = {}
+            counts[bucket] = int(counts.get(bucket, 0)) + 1
+            # 최근 48버킷만 유지
+            for k in sorted(counts)[:-48]:
+                counts.pop(k, None)
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(counts, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except Exception:
+            pass
 
     async def heartbeat(self, ws, interval: float) -> None:
         try:
@@ -1765,7 +1852,15 @@ class Bridge:
                 await ws.send(json.dumps({"op": 1, "d": self.seq}))
         except asyncio.CancelledError:
             return
-        except Exception:
+        except Exception as e:
+            # 하트비트 전송 실패 = 소켓이 죽은 것. 조용히 return 하면 run() 은 그대로 살아
+            # 좀비 연결로 남는다. 로그를 남기고 소켓을 닫아 run() 의 재연결을 유도한다.
+            print(f"heartbeat failed: {type(e).__name__}: {e!r} "
+                  f"(seq={self.seq}) → forcing reconnect", flush=True)
+            try:
+                await ws.close()
+            except Exception:
+                pass
             return
 
     async def poll_requests(self) -> None:
