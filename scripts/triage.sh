@@ -65,6 +65,14 @@ while IFS= read -r r; do
 
   # 레인 판정은 순수 로직 모듈(triage_lane.py)이 맡는다 — 어간 하나로 잡던 오분류를 막고
   # 답변·인용문을 external/decision 판정에서 뺀다. 판정 근거는 이 레코드의 필드뿐이다.
+  #
+  # lane_explicit: 이 레인이 사용자·크론이 직접 지정한 것인지. dispatcher 의
+  #   "external 인데 실행 동작이 없다" 안전장치가 추론된 external 만 되돌리도록
+  #   명시 레인 출처를 끝까지 보존한다(CodeRabbit #25-②).
+  lane_explicit=false
+  if [[ -n "$lane" && "$lane" != "null" ]]; then
+    lane_explicit=true
+  fi
   if [[ -z "$lane" || "$lane" == "null" ]]; then
     lane="$(jq -cn --arg title "$title" --arg goal "$goal" \
               --argjson dps "$dps" --argjson ctx "$ctx" \
@@ -80,12 +88,18 @@ while IFS= read -r r; do
     lane="decision"
   fi
 
+  # classified_text: 레인을 정한 바로 그 텍스트. dispatcher 의 안전장치가 task 의
+  # title·context.goal 로 다시 조립하면 브리지가 context.goal 만 남긴 경우
+  # ("원하는 것: 고객 안내" + 본문은 top-level goal) 판정 근거가 사라진다.
+  # 텍스트를 못 넘기면 안전장치는 "모름"으로 다루고 승인 질문을 없애지 않는다(CodeRabbit #25-①).
   jq -cn --arg task_id "$tid" --arg lane "$lane" --arg title "$title" \
+     --arg classified_text "$text" \
+     --argjson lane_explicit "$lane_explicit" \
      --argjson partition "$part" \
      --argjson offset "$off" \
      --argjson decision_points "$dps" \
      --argjson context "$ctx" \
-     '{task_id:$task_id, lane:$lane, title:$title, partition:$partition, offset:$offset, decision_points:$decision_points, context:$context, decided_at:(now|todate)}' \
+     '{task_id:$task_id, lane:$lane, title:$title, classified_text:$classified_text, lane_explicit:$lane_explicit, partition:$partition, offset:$offset, decision_points:$decision_points, context:$context, decided_at:(now|todate)}' \
     | rpk topic produce orchestration.triage -f '%v' >/dev/null
 
   # 처리 성공 → 이 레코드의 다음 오프셋으로 포인터 전진

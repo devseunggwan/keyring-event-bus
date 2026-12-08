@@ -26,7 +26,10 @@ import sys
 #   "바쁘게 보내도" → external 아님
 _EXTERNAL_IMPERATIVE = re.compile(
     r"(?:"
-    r"사\s*줘|사\s*라|사\s*줄래|구매해|구매할게|구매하자|"
+    # '사라'/'사줘' 는 낱말 안에서 걸리면 안 된다 — "회사가 사라질" 이 매칭되면
+    # 분석 요청이 외부 실행 승인으로 샌다. 앞뒤가 한글이면 낱말 내부로 본다.
+    r"(?<![가-힣])사\s*줘|(?<![가-힣])사\s*줄래|(?<![가-힣])사\s*라(?![가-힣])|"
+    r"구매해|구매할게|구매하자|"
     r"주문해|주문할게|주문하자|결제해|결제할게|"
     r"예약해|예약할게|예약하자|"
     r"발송해|발송하자|전송해|전송하자|"
@@ -45,10 +48,16 @@ _EXTERNAL_ANY = re.compile(
 )
 
 # --- build ---
-_BUILD = re.compile(r"(만들|작성|문서|pdf|리포트|보고서|앱|코드|구현|개발|정리|스크립트|자동화|리팩터|리팩토링)")
+# 이전 bash 판정은 nocasematch 였다 — 'PDF'·'HEALTH' 같은 대문자 요청이
+# research 로 새지 않도록 대소문자를 무시한다.
+_BUILD = re.compile(
+    r"(만들|작성|문서|pdf|리포트|보고서|앱|코드|구현|개발|정리|스크립트|자동화|리팩터|리팩토링)",
+    re.IGNORECASE)
 
 # --- ops ---
-_OPS = re.compile(r"(확인|점검|상태|삭제|세어|세기|목록|health|모니터|재기동|재시작|로그)")
+_OPS = re.compile(
+    r"(확인|점검|상태|삭제|세어|세기|목록|health|모니터|재기동|재시작|로그)",
+    re.IGNORECASE)
 
 # --- decision: 하나를 고르는 요청의 **요청 형태**만 ---
 # '할까' 단독 금지. 물음표가 붙은 '할까?' 또는 A/B 비교 표현일 때만.
@@ -60,6 +69,9 @@ _DECISION = re.compile(
     r"어느\s*(쪽|걸|것|게)|"
     r"무엇을\s*(고를|선택|할지)|"
     r"[AB]\s*안|"
+    # "A/B 중 골라" 처럼 '안' 없이 비교만 하는 형태도 하나를 고르는 요청이다.
+    r"[ABab]\s*[/·]\s*[ABab]|"
+    r"중\s*골라|"
     r"할까\s*\?"
     r")"
 )
@@ -89,8 +101,17 @@ def looks_like_answer(text: str, context: dict | None) -> bool:
     return False
 
 
+# 인용부호 안은 "분석 대상"이지 요청이 아니다 — "\"예약해줘\" 문장을 분석해줘".
+_QUOTED = re.compile(r"\"[^\"]*\"|'[^']*'|“[^”]*”|‘[^’]*’|「[^」]*」|『[^』]*』")
+
+
+def strip_quoted(text: str) -> str:
+    """인용된 구간을 지운다(요청 판정에서 인용문을 빼기 위해)."""
+    return _QUOTED.sub(" ", text or "")
+
+
 def has_external_imperative(text: str) -> bool:
-    return bool(_EXTERNAL_IMPERATIVE.search(text or ""))
+    return bool(_EXTERNAL_IMPERATIVE.search(strip_quoted(text or "")))
 
 
 def mentions_external_any(text: str) -> bool:

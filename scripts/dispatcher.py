@@ -217,17 +217,21 @@ def _load_offsets_with_migration() -> dict:
 def _external_really(task: dict) -> bool:
     """external 레인인데 실제로 외부로 나가는 요청이 있는가 — 안전장치.
 
-    본문(context.goal)이나 제목에 외부 동작 요청 형태가 하나도 없으면 False.
-    triage_lane 이 이미 요청 형태로 걸렀으니, 여기서는 한 번 더 넓게 확인해
-    '승인 카드가 뜨는데 실제 실행 동작은 없는' 경우를 research 로 떨어뜨린다.
+    판정은 **레인을 정한 바로 그 텍스트**(triage 의 classified_text)로 한다.
+    task 의 title·context.goal 로 다시 조립하면, 브리지가 "원하는 것: …" 만
+    context.goal 에 넣고 실제 본문은 top-level goal 에 둔 경우 요청 문장이
+    통째로 사라져 승인 질문이 조용히 없어진다.
+
+    classified_text 가 없으면 **모름**으로 보고 True(승인 질문 유지)를 돌려준다.
+    "텍스트가 없다"는 "외부 요청이 없다"는 증거가 아니다.
     """
-    goal = str((task.get("context") or {}).get("goal") or "")
-    title = str(task.get("title") or "")
-    text = f"{title} {goal}"
+    classified = task.get("classified_text")
+    if not isinstance(classified, str) or not classified.strip():
+        return True
     try:
         sys.path.insert(0, os.path.join(ROOT, "scripts"))
         from triage_lane import has_external_imperative
-        return has_external_imperative(text)
+        return has_external_imperative(classified)
     except Exception:
         # 모듈을 못 읽으면 안전하게 '실행 동작 있음'으로 보고 기존 동작을 유지한다.
         return True
@@ -278,15 +282,20 @@ def main() -> int:
 
         task = {"task_id": tid, "title": t.get("title") or tid,
                 "decision_points": t.get("decision_points") or [],
-                "context": t.get("context") or {}}
+                "context": t.get("context") or {},
+                # 레인 판정 근거와 출처를 끝까지 들고 간다(안전장치가 재조립하지 않게).
+                "classified_text": t.get("classified_text"),
+                "lane_explicit": bool(t.get("lane_explicit"))}
 
         if lane == "decision":
             for q in decision_requests(task, lane, t.get("title") or "결정이 필요합니다."):
                 produce("orchestration.decision_requests", q)
             print(f"dispatch {tid}: decision -> discord", flush=True)
-        elif lane == "external" and not _external_really(task):
-            # 안전장치: external 로 왔지만 본문·제목 어디에도 외부로 실제 나가는 요청이 없으면
+        elif lane == "external" and not task["lane_explicit"] and not _external_really(task):
+            # 안전장치: **추론된** external 인데 판정 텍스트에 외부로 나가는 요청이 없으면
             # 승인 질문을 만들지 않고 일반 배분으로 떨어뜨린다(오분류가 승인 카드로 새는 것 방지).
+            # 사용자·크론이 직접 지정한 external 은 건드리지 않는다 — OPERATIONS.md 의
+            # "명시 레인은 키워드 판정을 건너뛴다" 규칙을 지킨다.
             _dispatch_normal(tid, "research", task, rec)
             print(f"dispatch {tid}: external(no-op) -> research (safety)", flush=True)
         elif lane == "external":
