@@ -148,14 +148,16 @@ ok("H 여러 메시지로 분할", len(msgs) >= 2, len(msgs))
 for m in msgs:
     total = sum(len(e.get("title", "")) + len(e.get("description", ""))
                 + sum(len(f.get("name", "")) + len(f.get("value", "")) for f in e.get("fields", []))
+                + len((e.get("footer") or {}).get("text", ""))
                 for e in m)
     ok(f"H 메시지당 6000자 이하({total})", total <= db.EMBED_TOTAL_LIMIT)
 
-# ---- I. footer·timestamp 는 마지막 embed 에만 ----
+# ---- I. 분할된 모든 Discord 메시지에 footer, 마지막에만 timestamp ----
 msgs = db._build_result_embeds("done", False, "✅ 결과", long_body)
-ok("I 첫 embed footer 없음", "footer" not in msgs[0][0])
-ok("I 마지막 embed footer 있음", msgs[-1][-1].get("footer", {}).get("text") == db.RESULT_FOOTER_TEXT)
-ok("I timestamp 있음", "timestamp" in msgs[-1][-1])
+ok("I 모든 메시지에 식별 footer", all(
+   m[-1].get("footer", {}).get("text") == db.RESULT_FOOTER_TEXT for m in msgs))
+ok("I timestamp 마지막 메시지에 있음", "timestamp" in msgs[-1][-1])
+ok("I 앞 메시지에 timestamp 없음", all("timestamp" not in e for m in msgs[:-1] for e in m))
 
 # ---- J. 평문 폴백 ----
 fb = db._result_plaintext_fallback("req-1", "done", "요약", "req-1", False)
@@ -174,6 +176,28 @@ ok("K 필드가 embed 에 실림", msgs[0][0].get("fields") == fields)
 # 필드 value 한도
 big_fields = db._build_result_fields({"next_action": "가" * 3000}, {}, False)
 ok("K 필드 value 1024자 이하", len(big_fields[0]["value"]) <= db.EMBED_FIELD_VALUE_LIMIT)
+# 회귀: next_action 이 dict 여도 .strip() 으로 결과 답장 전체가 죽지 않아야 한다(CodeRabbit ①).
+dict_fields = db._build_result_fields(
+    {"next_action": {"label": "검토", "url": "https://example.invalid"}}, {}, False)
+ok("K next_action dict 안전 처리",
+   dict_fields[0]["value"] == '{"label":"검토","url":"https://example.invalid"}')
+ok("K next_action dict 도 1024자 이하",
+   len(dict_fields[0]["value"]) <= db.EMBED_FIELD_VALUE_LIMIT)
+
+# ---- L. 필드가 많아도 메시지당 6000자(CodeRabbit ⑤) ----
+big_fields = [{"name": f"필드{i}", "value": "나" * 1000, "inline": False} for i in range(25)]
+big_body = "가" * (db.EMBED_DESC_LIMIT * 3)
+lmsgs = db._build_result_embeds("done", False, "✅ " + "제목" * 60, big_body, big_fields)
+for m in lmsgs:
+    total = sum(len(e.get("title", "")) + len(e.get("description", ""))
+                + sum(len(f.get("name", "")) + len(f.get("value", ""))
+                      for f in e.get("fields", []))
+                + len((e.get("footer") or {}).get("text", "")) for e in m)
+    ok(f"L 메시지당 6000자 이하({total})", total <= db.EMBED_TOTAL_LIMIT)
+ok("L 필드 25개 전부 실림",
+   sum(len(e.get("fields") or []) for m in lmsgs for e in m) == 25)
+ok("L 각 메시지에 footer", all(m[-1].get("footer", {}).get("text") == db.RESULT_FOOTER_TEXT
+                              for m in lmsgs))
 
 print(f"\n{pass_n} passed, {fail_n} failed")
 sys.exit(1 if fail_n else 0)

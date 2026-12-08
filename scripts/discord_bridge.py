@@ -654,6 +654,7 @@ EMBED_FIELD_VALUE_LIMIT = 1024
 EMBED_FOOTER_LIMIT = 2048
 EMBED_TOTAL_LIMIT = 6000      # 한 메시지에 실리는 모든 embed 의 title+desc+fields+footer 합
 EMBED_MAX_PER_MSG = 10        # 한 메시지에 실을 수 있는 embed 개수
+RESULT_FIELDS_GROUP_LIMIT = 3500  # 필드 묶음 하나가 한 임베드에서 차지할 상한(6000자 예산 안쪽)
 RESULT_FOOTER_TEXT = "키링 오케스트레이터"
 
 STATUS_COLORS = {"done": 0x2ECC71, "needs_user": 0xF1C40F, "failed": 0xE74C3C}
@@ -732,48 +733,55 @@ def _format_summary(summary: str) -> str:
 
 
 def _split_text_on_boundary(text: str, limit: int) -> list[str]:
-    """긴 본문을 문단 → 줄 → 문장 → 단어 경계에서 자른다(순수). 문장 중간 절단 금지.
-
-    코드블록 울타리가 조각 사이에서 열린 채 끊기면 닫고 다음 조각에서 다시 연다.
-    """
+    """긴 본문을 문단 → 줄 → 문장 → 단어 경계에서 자르되 코드울타리 길이를 포함한다."""
     text = (text or "").strip()
     if not text:
         return []
-    if len(text) <= limit:
-        return [text]
+    if limit <= 8:
+        return [text[:limit]]
     parts: list[str] = []
     rest = text
-    while len(rest) > limit:
-        window = rest[:limit]
-        cut = window.rfind("\n\n")
-        if cut < limit // 2:
-            cut = window.rfind("\n")
-        if cut < limit // 2:
-            cut = -1
-            for m in re.finditer(r"[.!?。！？][\s\"')\]]", window):
-                if m.end() >= limit // 2:
-                    cut = m.end()
-        if cut < limit // 2:
-            cut = window.rfind(" ")
-        if cut < limit // 2:
-            cut = limit
-        parts.append(rest[:cut].rstrip())
-        rest = rest[cut:].lstrip()
-    if rest:
-        parts.append(rest)
-    # 코드블록 울타리 균형 맞추기: 조각마다 ``` 개수가 홀수면 닫고/열어 준다.
-    balanced: list[str] = []
     reopen = False
-    for p in parts:
-        if reopen:
-            p = "```\n" + p
-        if p.count("```") % 2 == 1:
-            p = p + "\n```"
-            reopen = True
+    while rest:
+        prefix = "```\n" if reopen else ""
+        budget = limit - len(prefix)
+        if len(rest) <= budget:
+            cut = len(rest)
         else:
-            reopen = False
-        balanced.append(p)
-    return balanced
+            window = rest[:budget]
+            # Reserve room for a closing fence before choosing the boundary.
+            if window.count("```") % 2 == 1:
+                window = window[:-4] if len(window) >= 4 else ""
+            cut = window.rfind("\n\n")
+            if cut < budget // 2:
+                cut = window.rfind("\n")
+            if cut < budget // 2:
+                cut = -1
+                for m in re.finditer(r"[.!?。！？][\s\"')\]]", window):
+                    if m.end() >= budget // 2:
+                        cut = m.end()
+            if cut < budget // 2:
+                cut = window.rfind(" ")
+            if cut < budget // 2:
+                cut = len(window)
+            if cut <= 0:
+                cut = min(len(rest), budget - 4)
+        raw = rest[:cut].rstrip()
+        if not raw:
+            raw = rest[:max(1, budget - 4)]
+            cut = len(raw)
+        rest = rest[cut:].lstrip()
+        opens_next = raw.count("```") % 2 == 1
+        piece = prefix + raw + ("\n```" if opens_next else "")
+        # Defensive trim: wrappers must never push the payload over Discord's limit.
+        if len(piece) > limit:
+            overflow = len(piece) - limit
+            raw = raw[:-overflow].rstrip()
+            piece = prefix + raw + ("\n```" if opens_next else "")
+            rest = raw[-overflow:] + rest
+        parts.append(piece)
+        reopen = opens_next
+    return parts
 
 
 def _build_result_embeds(status: str | None, needs_user: bool, title: str,
@@ -782,7 +790,8 @@ def _build_result_embeds(status: str | None, needs_user: bool, title: str,
     """결과 하나를 embed 메시지 묶음으로 만든다(순수).
 
     반환: [[embed, ...], ...] — 바깥 리스트는 '메시지' 단위. 한 메시지 합계가
-    EMBED_TOTAL_LIMIT 을 넘으면 다음 메시지로 넘긴다. footer·timestamp 는 마지막 embed.
+    EMBED_TOTAL_LIMIT 을 넘으면 다음 메시지로 넘긴다. 식별 footer 는 메시지마다,
+    timestamp 는 마지막 embed 에만.
     """
     key = _result_status_key(status, needs_user)
     color = _status_color(key)
@@ -791,34 +800,66 @@ def _build_result_embeds(status: str | None, needs_user: bool, title: str,
     chunks = _split_text_on_boundary(_format_summary(body), EMBED_DESC_LIMIT) or [""]
     stamp = ts or datetime.now(timezone.utc).isoformat()
 
+    # footer·timestamp 도 한 메시지의 6000자 합계에 들어가므로 먼저 떼어 둔다.
+    reserved = len(RESULT_FOOTER_TEXT) + len(stamp)
+    budget = EMBED_TOTAL_LIMIT - reserved
+
+    # 임베드 한 장의 글자 수(title+description+fields). footer 는 따로 센다.
+    def _embed_len(embed: dict) -> int:
+        return (len(embed.get("title") or "") + len(embed.get("description") or "")
+                + sum(len(x.get("name", "")) + len(x.get("value", ""))
+                      for x in embed.get("fields") or []))
+
+    # 필드는 25개/1024자 제한과 별개로 한 임베드에 다 넣으면 6000자를 넘는다.
+    # 그래서 필드를 여러 임베드로 나눠 담을 수 있는 묶음으로 자른다.
+    field_groups: list[list[dict]] = []
+    group: list[dict] = []
+    group_len = 0
+    for x in fields[:25]:
+        xlen = len(x.get("name", "")) + len(x.get("value", ""))
+        if group and (group_len + xlen) > RESULT_FIELDS_GROUP_LIMIT:
+            field_groups.append(group)
+            group, group_len = [], 0
+        group.append(x)
+        group_len += xlen
+    if group:
+        field_groups.append(group)
+
+    # 임베드 순서: 첫 본문(+들어가면 필드) → 남은 필드 묶음 → 나머지 본문.
+    units: list[dict] = []
+    head: dict = {"color": color, "description": chunks[0]}
+    if title:
+        head["title"] = title
+    units.append(head)
+    for fg in field_groups:
+        fg_len = sum(len(x.get("name", "")) + len(x.get("value", "")) for x in fg)
+        if _embed_len(units[-1]) + fg_len <= EMBED_DESC_LIMIT:
+            units[-1]["fields"] = (units[-1].get("fields") or []) + fg
+        else:
+            units.append({"color": color, "fields": fg})
+    for chunk in chunks[1:]:
+        units.append({"color": color, "description": chunk})
+
     messages: list[list[dict]] = []
     cur: list[dict] = []
     cur_len = 0
-    first = True
-    for chunk in chunks:
-        t = title if first else None
-        f = fields if first else []
-        piece_len = len(t or "") + len(chunk) + sum(
-            len(x.get("name", "")) + len(x.get("value", "")) for x in f) + 40
-        if cur and (cur_len + piece_len > EMBED_TOTAL_LIMIT
+    for u in units:
+        ulen = _embed_len(u)
+        if cur and (cur_len + ulen > budget
                     or len(cur) >= EMBED_MAX_PER_MSG):
             messages.append(cur)
             cur, cur_len = [], 0
-        e: dict = {"color": color, "description": chunk}
-        if t:
-            e["title"] = t
-        if f:
-            e["fields"] = f
-        cur.append(e)
-        cur_len += piece_len
-        first = False
+        # 한 장이 예산을 넘더라도(방어) 단독 메시지로 내보내고 다음 장부터 새 메시지.
+        cur.append(u)
+        cur_len += ulen
     if cur:
         messages.append(cur)
     if not messages:
         messages = [[{"color": color, "description": "", "title": title}]]
-    last = messages[-1][-1]
-    last["footer"] = {"text": RESULT_FOOTER_TEXT[:EMBED_FOOTER_LIMIT]}
-    last["timestamp"] = stamp
+    # 각 Discord 메시지에 식별 footer 를 둬야 sweep 이 분할된 모든 메시지를 관리한다.
+    for message in messages:
+        message[-1]["footer"] = {"text": RESULT_FOOTER_TEXT[:EMBED_FOOTER_LIMIT]}
+    messages[-1][-1]["timestamp"] = stamp
     return messages
 
 
@@ -830,7 +871,13 @@ def _build_result_fields(res: dict, meta: dict, is_suffix: bool) -> list[dict]:
         if parent_title:
             fields.append({"name": "이어받은 작업", "value": parent_title,
                            "inline": False})
-    nxt = (res.get("next_action") or res.get("next") or "").strip()
+    nxt = res.get("next_action") or res.get("next") or ""
+    if not isinstance(nxt, str):
+        try:
+            nxt = json.dumps(nxt, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            nxt = str(nxt)
+    nxt = nxt.strip()
     if nxt:
         fields.append({"name": "다음 행동",
                        "value": nxt[:EMBED_FIELD_VALUE_LIMIT], "inline": False})
@@ -1082,8 +1129,9 @@ def _reply_result_sync(state: dict) -> None:
             messages = None
 
         sent_first = None
+        sent_ids: list[str] = []
         if messages:
-            ok_all = True
+            failed_post = False
             for mi, embeds in enumerate(messages):
                 payload = {"embeds": embeds, "allowed_mentions": {"parse": []}}
                 if mi == 0 and components:
@@ -1092,14 +1140,28 @@ def _reply_result_sync(state: dict) -> None:
                     payload["message_reference"] = ref
                 mcode, mmsg = api("POST", f"/channels/{target_ch}/messages", payload)
                 print(f"replied result {tid} -> {mcode} (thread {target_ch}, embed msg {mi})", flush=True)
-                if mcode not in (200, 201):
-                    ok_all = False
+                if mcode not in (200, 201) or not isinstance(mmsg, dict) or not mmsg.get("id"):
+                    failed_post = True
                     break
+                sent_ids.append(str(mmsg["id"]))
                 if mi == 0:
                     sent_first = mmsg
-            if not ok_all:
-                messages = None  # 일부 실패 → 평문 폴백(중복 위험 최소화)
-                sent_first = None
+            if failed_post:
+                # 평문 폴백 전에 이미 전송한 조각을 되돌린다. 삭제가 하나라도 실패하면
+                # 동일 내용을 중복 게시하지 않고, 살아 있는 조각을 추적으로 남긴다.
+                survivors: list[str] = []
+                for mid in sent_ids:
+                    dcode, _ = api("DELETE", f"/channels/{target_ch}/messages/{mid}")
+                    if dcode not in (200, 204, 404):
+                        survivors.append(mid)
+                if survivors:
+                    print(f"partial result retained {tid}: messages={survivors}; no plaintext fallback", flush=True)
+                    sent_ids = survivors
+                    sent_first = {"id": survivors[0]}
+                    messages = []
+                else:
+                    messages = None
+                    sent_first = None
 
         if not messages:
             content = _result_plaintext_fallback(tid, status, summary, matched_key, is_suffix)
@@ -1111,12 +1173,15 @@ def _reply_result_sync(state: dict) -> None:
             code, msg = api("POST", f"/channels/{target_ch}/messages", payload)
             print(f"replied result {tid} -> {code} (thread {target_ch}, plaintext fallback)", flush=True)
             sent_first = msg if code in (200, 201) else None
+            sent_ids = [str(msg["id"])] if isinstance(msg, dict) and msg.get("id") else []
 
         if sent_first is not None:
             replied.append(key)
             state["replied_results"] = replied[-500:]
             if isinstance(sent_first, dict) and sent_first.get("id"):
-                rm = {"channel_id": target_ch, "message_id": sent_first["id"], "created_at": int(time.time())}
+                rm = {"channel_id": target_ch, "message_id": sent_first["id"],
+                      "message_ids": sent_ids or [str(sent_first["id"])],
+                      "created_at": int(time.time())}
                 if is_result_thread:
                     rm["thread_id"] = target_ch
                 # 버튼 custom_id 로 키를 잡는다 → 클릭 핸들러가 정확히 찾는다(#5/#6).
@@ -1455,6 +1520,8 @@ def sweep_parent_channel(state: dict, bot_id: str | None, force: bool = False) -
     for rm in (state.get("result_msgs") or {}).values():
         if rm.get("message_id"):
             keep_msgs.add(str(rm["message_id"]))
+        for mid in rm.get("message_ids") or []:
+            keep_msgs.add(str(mid))
         if rm.get("thread_id"):
             keep_msgs.add(str(rm["thread_id"]))
     # 우리 것(다른 시스템 제외) — 다른 시스템 스레드 id 는 상태에 없으므로 keep 에 안 들어가지만,
@@ -1607,8 +1674,10 @@ class Bridge:
                             if th == rm["thread_id"]:
                                 self.state["result_threads"].pop(t, None)
                     else:
-                        code, _ = api("DELETE", f"/channels/{rm['channel_id']}/messages/{rm['message_id']}")
-                        print(f"result ack delete {rm['message_id']} -> {code}", flush=True)
+                        ids = rm.get("message_ids") or [rm["message_id"]]
+                        for mid in ids:
+                            code, _ = api("DELETE", f"/channels/{rm['channel_id']}/messages/{mid}")
+                            print(f"result ack delete {mid} -> {code}", flush=True)
                     self.state.get("result_msgs", {}).pop(cid, None)
                     save_state(self.state)
                 else:
