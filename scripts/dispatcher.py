@@ -214,6 +214,49 @@ def _load_offsets_with_migration() -> dict:
     return seed
 
 
+def _external_really(task: dict) -> bool:
+    """external 레인인데 실제로 외부로 나가는 요청이 있는가 — 안전장치.
+
+    본문(context.goal)이나 제목에 외부 동작 요청 형태가 하나도 없으면 False.
+    triage_lane 이 이미 요청 형태로 걸렀으니, 여기서는 한 번 더 넓게 확인해
+    '승인 카드가 뜨는데 실제 실행 동작은 없는' 경우를 research 로 떨어뜨린다.
+    """
+    goal = str((task.get("context") or {}).get("goal") or "")
+    title = str(task.get("title") or "")
+    text = f"{title} {goal}"
+    try:
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        from triage_lane import has_external_imperative
+        return has_external_imperative(text)
+    except Exception:
+        # 모듈을 못 읽으면 안전하게 '실행 동작 있음'으로 보고 기존 동작을 유지한다.
+        return True
+
+
+def _dispatch_normal(tid: str, lane: str, task: dict, rec: dict) -> None:
+    """research/build/ops 를 큐 파일 + dispatch 토픽으로 배분한다."""
+    entry = {"task_id": tid, "lane": lane, "title": task["title"],
+             "partition": rec.get("partition"), "offset": rec.get("offset"),
+             "queued_at": datetime.now(KST).isoformat()}
+    with open(QUEUE, "a") as f:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    dispatch_evt = {
+        "task_id": tid,
+        "lane": lane,
+        "title": task["title"],
+        "goal": (task.get("context") or {}).get("goal") or task.get("goal") or "",
+        "decision_points": task.get("decision_points") or [],
+        "context": task.get("context") or {},
+        "state": "queued",
+        "idempotency_key": f"triage:{rec.get('partition')}:{rec.get('offset')}",
+        "source": {"topic": "orchestration.triage",
+                   "partition": rec.get("partition"), "offset": rec.get("offset")},
+        "queued_at": entry["queued_at"],
+        "ts": datetime.now(KST).isoformat(),
+    }
+    produce("orchestration.dispatch", dispatch_evt)
+
+
 def main() -> int:
     os.makedirs(STATE, exist_ok=True)
     offs = _load_offsets_with_migration()
@@ -241,33 +284,17 @@ def main() -> int:
             for q in decision_requests(task, lane, t.get("title") or "결정이 필요합니다."):
                 produce("orchestration.decision_requests", q)
             print(f"dispatch {tid}: decision -> discord", flush=True)
+        elif lane == "external" and not _external_really(task):
+            # 안전장치: external 로 왔지만 본문·제목 어디에도 외부로 실제 나가는 요청이 없으면
+            # 승인 질문을 만들지 않고 일반 배분으로 떨어뜨린다(오분류가 승인 카드로 새는 것 방지).
+            _dispatch_normal(tid, "research", task, rec)
+            print(f"dispatch {tid}: external(no-op) -> research (safety)", flush=True)
         elif lane == "external":
             for q in decision_requests(task, lane, "외부로 나가는 일입니다. 사용자 승인이 필요합니다."):
                 produce("orchestration.decision_requests", q)
             print(f"dispatch {tid}: external -> approval question", flush=True)
         else:
-            entry = {"task_id": tid, "lane": lane, "title": task["title"],
-                     "partition": rec.get("partition"), "offset": rec.get("offset"),
-                     "queued_at": datetime.now(KST).isoformat()}
-            # 1) 기존 큐 파일(호환 유지)
-            with open(QUEUE, "a") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            # 2) dispatch 토픽에 배분 이벤트 발행(신규 정식 경로)
-            dispatch_evt = {
-                "task_id": tid,
-                "lane": lane,
-                "title": task["title"],
-                "goal": (task.get("context") or {}).get("goal") or task.get("goal") or "",
-                "decision_points": task.get("decision_points") or [],
-                "context": task.get("context") or {},
-                "state": "queued",
-                "idempotency_key": f"triage:{rec.get('partition')}:{rec.get('offset')}",
-                "source": {"topic": "orchestration.triage",
-                           "partition": rec.get("partition"), "offset": rec.get("offset")},
-                "queued_at": entry["queued_at"],
-                "ts": datetime.now(KST).isoformat(),
-            }
-            produce("orchestration.dispatch", dispatch_evt)
+            _dispatch_normal(tid, lane, task, rec)
             print(f"dispatch {tid}: {lane} -> queue + dispatch topic", flush=True)
 
         # 처리 성공 → 포인터 전진

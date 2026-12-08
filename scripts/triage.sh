@@ -63,17 +63,19 @@ while IFS= read -r r; do
     continue
   fi
 
+  # 레인 판정은 순수 로직 모듈(triage_lane.py)이 맡는다 — 어간 하나로 잡던 오분류를 막고
+  # 답변·인용문을 external/decision 판정에서 뺀다. 판정 근거는 이 레코드의 필드뿐이다.
   if [[ -z "$lane" || "$lane" == "null" ]]; then
-    shopt -s nocasematch
-    if [[ "$text" =~ (사야|구매|결제|예약|발송|보내|전화|주문|로그인|인증) ]]; then lane="external"
-    elif [[ "$text" =~ (만들|작성|문서|pdf|리포트|앱|코드|구현|정리) ]]; then lane="build"
-    elif [[ "$text" =~ (확인|점검|상태|삭제|세어|세기|목록|health) ]]; then lane="ops"
-    elif [[ "$text" =~ (골라|골라야|선택해|선택할|정해|정해야|어느|할까|결정해|결정할|결정이 필요) ]]; then lane="decision"
-    else lane="research"; fi
-    shopt -u nocasematch
+    lane="$(jq -cn --arg title "$title" --arg goal "$goal" \
+              --argjson dps "$dps" --argjson ctx "$ctx" \
+              '{title:$title, goal:$goal, decision_points:$dps, context:$ctx}' \
+            | python3 "$ROOT/scripts/triage_lane.py")"
+    # 판정이 비어 돌아오면(모듈 오류 등) 가장 안전한 기본값으로 둔다.
+    [[ -z "$lane" ]] && lane="research"
   fi
 
   # 사용자가 정할 지점이 있으면, 외부 실행이 아닌 한 decision 이 먼저다
+  # (triage_lane.py 가 이미 반영하지만, 명시 lane 이 들어온 레코드도 같은 규칙을 지킨다)
   if [[ "$(printf '%s' "$dps" | jq 'length')" -gt 0 && "$lane" != "external" ]]; then
     lane="decision"
   fi
