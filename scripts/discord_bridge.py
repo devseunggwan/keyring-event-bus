@@ -200,11 +200,23 @@ def save_state(s: dict) -> None:
 
 # ---------------------------------------------------------------- kafka
 
-def produce(topic: str, payload: dict) -> None:
-    subprocess.run(["rpk", "topic", "produce", topic, "-f", "%v"],
-                   input=json.dumps(payload, ensure_ascii=False).encode(),
-                   env=dict(os.environ, RPK_BROKERS=BROKERS), check=False,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def produce(topic: str, payload: dict) -> bool:
+    """토픽에 발행한다. rpk 가 비정상 종료하면 False 를 돌려준다(#10).
+
+    호출부(_ingest_thread 등)가 발행 성공 여부를 확인한 뒤에야 메시지 id 를 seen 으로
+    기록하고 접수 회신을 보낼 수 있게 한다 — 발행 실패를 성공으로 기록해 복구가
+    그 후속 글을 영영 건너뛰는 일을 막는다. 반환값을 무시하는 다른 호출부는 기존과
+    동작이 같다(예전엔 실패를 조용히 삼켰다).
+    """
+    p = subprocess.run(["rpk", "topic", "produce", topic, "-f", "%v"],
+                       input=json.dumps(payload, ensure_ascii=False).encode(),
+                       env=dict(os.environ, RPK_BROKERS=BROKERS), check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if p.returncode != 0:
+        err = (p.stderr or b"").decode(errors="replace")[:300]
+        print(f"produce failed topic={topic} rc={p.returncode}: {err}", flush=True)
+        return False
+    return True
 
 
 def consume(topic: str) -> list[dict]:
@@ -692,8 +704,12 @@ STATUS_LABELS = {"done": "완료", "needs_user": "사용자 확인 필요", "fai
 
 
 def _result_status_key(status: str | None, needs_user: bool = False) -> str:
-    """결과 상태를 embed 색·아이콘 키로 정규화한다(순수)."""
-    s = (status or "").strip().lower()
+    """결과 상태를 embed 색·아이콘 키로 정규화한다(순수).
+
+    status 가 문자열이 아니면(예: 숫자 1) 알 수 없는 상태로 본다 — `.strip()` 이
+    예외를 던져 같은 배치 뒤 결과들이 처리되지 않는 것을 막는다(#1).
+    """
+    s = status.strip().lower() if isinstance(status, str) else ""
     if needs_user or s == "needs_user":
         return "needs_user"
     if s in STATUS_COLORS:
@@ -773,6 +789,32 @@ def _format_summary(summary: str) -> str:
     return "\n".join(out).strip()
 
 
+def _fence_open_after(raw: str, was_open: bool) -> bool:
+    """청크 텍스트(raw)를 줄 단위로 훑어 코드펜스가 열린 채 끝나는지 판정한다(#2).
+
+    백틱 부분문자열이 아니라 **줄**이 펜스인지로 센다: 앞 공백을 뗀 뒤 ```로 시작하는
+    줄만 펜스다. `Use three backticks (```) in the example.` 같은 인라인 백틱은 펜스가
+    아니므로 열림으로 오판하지 않는다. 열림/닫힘 상태는 청크 경계를 넘겨 이월된다.
+    """
+    open_ = was_open
+    for line in raw.split("\n"):
+        if line.lstrip().startswith("```"):
+            open_ = not open_
+    return open_
+
+
+def _id_le(a, b) -> bool:
+    """Discord 스노플레이크 id 를 숫자로 비교: a <= b (#8).
+
+    두 값이 모두 숫자 문자열이면 정수 비교(자릿수가 달라도 정확). 하나라도 숫자가
+    아니면 문자열 비교로 폴백한다(워터마크가 깨져도 예외 없이 동작).
+    """
+    try:
+        return int(a) <= int(b)
+    except (TypeError, ValueError):
+        return str(a) <= str(b)
+
+
 def _split_text_on_boundary(text: str, limit: int) -> list[str]:
     """긴 본문을 문단 → 줄 → 문장 → 단어 경계에서 자르되 코드울타리 길이를 포함한다.
 
@@ -833,7 +875,7 @@ def _split_text_on_boundary(text: str, limit: int) -> list[str]:
             cut = max(1, min(budget, len(rest)))
         chunk = rest[:cut]
         raw = chunk.rstrip()
-        opens_next = reopen ^ (raw.count("```") % 2 == 1)
+        opens_next = _fence_open_after(raw, reopen)
         piece = prefix + raw + ("\n```" if opens_next else "")
         # 방어: 어떤 이유로든 limit 을 넘으면 원본 rest 를 새 cut 으로 다시 자른다.
         if len(piece) > limit:
@@ -843,10 +885,19 @@ def _split_text_on_boundary(text: str, limit: int) -> list[str]:
             if cut <= 0:
                 cut = 1
             raw = rest[:cut].rstrip()
-            opens_next = reopen ^ (raw.count("```") % 2 == 1)
+            opens_next = _fence_open_after(raw, reopen)
             piece = prefix + raw + ("\n```" if opens_next else "")
         parts.append(piece)
-        rest = rest[cut:].lstrip()
+        tail = rest[cut:]
+        if opens_next:
+            # #3: 코드블록이 열린 채 이어지면 다음 코드 줄의 들여쓰기를 보존한다.
+            # 앞쪽 개행만 정리하고 공백은 남긴다(펜스 재개 뒤 들여쓰기가 살아난다).
+            rest = tail.lstrip("\n")
+        else:
+            # 산문 경계는 기존대로 공백까지 정리한다.
+            rest = tail.lstrip()
+        if not rest.strip():
+            break
         reopen = opens_next
     return parts
 
@@ -1179,7 +1230,13 @@ def _reply_result_sync(state: dict) -> None:
                 if created >= best_created:
                     best_created = created
                     q_meta = q
-        summary = (res.get("summary") or res.get("status") or "").strip()
+        # summary·status 가 문자열이 아닐 수 있다(예: status 숫자). `.strip()` 이 예외를
+        # 던지면 이 배치 뒤 결과가 안 도므로 안전하게 문자열로 만든다(#1).
+        _summary_raw = res.get("summary")
+        if not _summary_raw:
+            _summary_raw = res.get("status")
+        summary = _summary_raw.strip() if isinstance(_summary_raw, str) else (
+            "" if _summary_raw is None else str(_summary_raw))
         status = res.get("status") or ""
         needs_user = res.get("needs_user") is True
         status_key = _result_status_key(status, needs_user)
@@ -1329,7 +1386,10 @@ def _reply_result_sync(state: dict) -> None:
                     messages = None
                     sent_first = None
 
-        if not messages and not retained:
+        # 평문 폴백은 **영구적 embed 거부**(4xx·빌드 실패)일 때만 쓴다. 일시 실패(429/5xx)로
+        # 조각을 모두 되돌린 경우엔 평문(1700자 잘림)으로 대체하지 않고 다음 폴에서 embed
+        # 전체를 다시 전달한다(#4). 그래야 오프셋이 잘린 내용 위로 전진하지 않는다.
+        if not messages and not retained and not retryable:
             content = _result_plaintext_fallback(tid, status, summary, matched_key, is_suffix)
             payload = {"content": content[:1900], "allowed_mentions": {"parse": []}}
             if ref:
@@ -1365,9 +1425,12 @@ def _reply_result_sync(state: dict) -> None:
                 # 버튼 custom_id 로 키를 잡는다 → 클릭 핸들러가 정확히 찾는다(#5/#6).
                 state.setdefault("result_msgs", {})[button_cid] = rm
                 save_state(state)
-                # 추적을 저장한 뒤에야 첫 메시지에 확인 버튼을 붙인다(#2). 게시 도중
-                # 클릭이 와도 핸들러가 완전한 묶음을 보고 모든 조각을 지울 수 있다.
-                if components:
+                # #5: 확인 버튼은 **모든 조각이 전달된 뒤에만** 붙인다. partial(미전송 조각이 남음)이면
+                # 버튼을 붙이지 않는다 — 아직 안 올라간 조각이 있는데 버튼을 달면, 클릭 시 첫 메시지만
+                # 지워지고 남은 조각은 추적 밖에 남는다. 버튼은 _retry_pending_results 가 마지막
+                # 조각까지 배달한 뒤 추적을 완성하고 붙인다. 첫 시도 완료(partial is None)는 여기서
+                # save-before-PATCH 순서 그대로 붙인다.
+                if components and partial is None:
                     pcode, _ = api("PATCH", f"/channels/{target_ch}/messages/{sent_first['id']}",
                                    {"components": components})
                     print(f"result confirm button attached {tid} -> {pcode}", flush=True)
@@ -1387,9 +1450,10 @@ def _reply_result_sync(state: dict) -> None:
                     "sent_ids": list(sent_ids),
                     "created_at": int(time.time()),
                 })
-                # 2차리뷰 Minor1: 질문 스레드에 답장 중이었다면 그 스레드 id 를 저장해,
-                # 재시도 완료 시 질문 수명(cleanup_due·result_pending)을 정상 마무리한다.
-                if thread_q_meta is not None and thread_q_meta.get("answered"):
+                # #6: 대상이 질문 스레드면 답변 전이라도 그 스레드 id 를 저장한다. 답변이 부분
+                # 전달 뒤에 와도 재시도 완료 시 정상 마무리(cleanup_due·result_pending)를 할 수 있다.
+                # answered 여부 검사는 재시도 완료(_retry_pending_results)에서 그대로 유지한다.
+                if thread_q_meta is not None:
                     partial["q_thread_id"] = target_ch
                 state.setdefault("pending_result_deliveries", {})[button_cid] = partial
                 halted_parts.add(part)
@@ -1439,16 +1503,32 @@ def _retry_pending_results(state: dict) -> None:
             continue
         still_unsent: list[list[dict]] = []
         failed = False
+        failed_code = None
         for idx, embeds in enumerate(unsent):
             payload = {"embeds": embeds, "allowed_mentions": {"parse": []}}
             mcode, mmsg, rl = _post_with_retry(f"/channels/{ch}/messages", payload)
             print(f"retry result chunk {key} -> {mcode} (thread {ch})", flush=True)
             if mcode not in (200, 201) or not isinstance(mmsg, dict) or not mmsg.get("id"):
                 failed = True
+                failed_code = mcode
                 still_unsent = unsent[idx:]  # 이 조각부터 다시
                 break
             rec.setdefault("sent_ids", []).append(str(mmsg["id"]))
         if failed:
+            # #7: 목적지 소실(404 등) 같은 **영구 실패**는 pending 을 무한 보류하면 그 파티션의
+            # 뒤 결과가 영원히 막힌다. 영구 실패로 판정되면 미전달을 terminal 로 기록하고
+            # 파티션을 해제한다(답장 완료로는 표시하지 않고 오프셋만 전진). 일시 실패(429/5xx)는
+            # pending 을 유지해 다음 폴에서 재시도한다.
+            permanent = (isinstance(failed_code, int) and 400 <= failed_code < 500
+                         and failed_code != 429)
+            if permanent:
+                pend.pop(button_cid, None)
+                if part and rec.get("nxt") is not None:
+                    offs[part] = rec["nxt"]
+                save_state(state)
+                print(f"partial result terminal {key}: permanent failure {failed_code} "
+                      f"(destination gone) — partition released, not marked delivered", flush=True)
+                continue
             rec["unsent"] = still_unsent
             pend[button_cid] = rec
             save_state(state)
@@ -1457,6 +1537,15 @@ def _retry_pending_results(state: dict) -> None:
         rm = (state.get("result_msgs") or {}).get(button_cid)
         if rm is not None:
             rm["message_ids"] = list(rec.get("sent_ids") or rm.get("message_ids") or [])
+        # #5: partial 동안 버튼을 붙이지 않았으므로, 이제 모든 조각이 배달됐으니 추적을 완성한
+        # 뒤 첫 메시지에 확인 버튼을 붙인다(save-before-PATCH 유지). 실패하면 button_pending.
+        comps = rm.get("button_components") if rm is not None else None
+        if rm is not None and comps and rm.get("message_id") and not rm.get("button_pending"):
+            pcode, _ = api("PATCH", f"/channels/{ch}/messages/{rm['message_id']}",
+                           {"components": comps})
+            print(f"retry result confirm button attached {key} -> {pcode}", flush=True)
+            if pcode not in (200, 201, 204):
+                rm["button_pending"] = True
         pend.pop(button_cid, None)
         if key and key not in replied:
             replied.append(key)
@@ -2185,7 +2274,11 @@ class Bridge:
         }
         if parent_task:
             payload["parent_task_id"] = parent_task
-        produce("orchestration.tasks", payload)
+        # #10: 발행이 실패하면 seen 에 기록하지 않고 회신도 보내지 않는다 — 성공으로 기록하면
+        # 복구 스윕이 워터마크를 전진시켜 이 후속 글을 영영 건너뛴다. False 면 다음 폴에서 재시도.
+        if not produce("orchestration.tasks", payload):
+            print(f"thread follow-up {mid} (thread {ch}) publish FAILED — not recorded, will retry", flush=True)
+            return False
         seen.append(mid)
         self.state["seen_messages"] = seen[-500:]
         save_state(self.state)
@@ -2262,7 +2355,10 @@ class Bridge:
         }
         if ctx:
             payload["context"] = ctx
-        produce("orchestration.tasks", payload)
+        # #10: 발행 실패면 seen 기록·요청 등록·회신을 하지 않는다(다음 폴 재시도).
+        if not produce("orchestration.tasks", payload):
+            print(f"request from discord {mid} publish FAILED — not recorded, will retry", flush=True)
+            return False
         seen.append(mid)
         self.state["seen_messages"] = seen[-500:]
         # 결과를 원 요청 메시지에 답장하려면 task_id -> (channel, message) 매핑이 필요하다.
@@ -2337,7 +2433,10 @@ class Bridge:
             pages += 1
             for m in tmsgs:
                 mid = m.get("id")
-                if wm and mid == wm:
+                # #8: 워터마크를 숫자로 비교한다. 워터마크 메시지가 삭제됐으면 == 비교는 영원히
+                # 안 맞아 더 오래된 메시지까지 수집돼 재발행된다. 숫자 id 가 워터마크 이하이면
+                # (그 이하는 이미 본 것) 거기서 멈춘다 — 워터마크가 있어도 없어도 그 위만 회수.
+                if wm and _id_le(mid, wm):
                     reached = True
                     break
                 collected.append(m)
@@ -2427,12 +2526,20 @@ class Bridge:
                 if not mid or not text:
                     continue
                 if mid in (self.state.get("seen_messages") or []) or mid in seen_here:
-                    continue
-                # _ingest_thread 는 성공 시 True, 이미 본 메시지/빈 글이면 False 를 준다.
-                # False 는 '발행 못 함'이 아니라 '처리할 필요 없음'이므로 실패로 보지 않는다.
-                try:
-                    self._ingest_thread(th, mid, text)
+                    # #9: 전역 seen 캐시에 있어 건너뛰는 id 도 이 스레드의 seen_here 에 남긴다.
+                    # 갭이 500개를 넘어 전역 캐시에서 밀려나도, 스윕 완료(워터마크 전진) 전까지는
+                    # seen_here 로 재발행을 막는다. 워터마크가 갭을 덮을 때 함께 비운다.
                     seen_here.add(mid)
+                    continue
+                # _ingest_thread 는 성공 시 True, 이미 본 메시지/빈 글이면 False, **발행 실패도 False**.
+                # 여기 도달했다는 건 mid 가 seen_messages·seen_here 에 없다는 뜻이라, False 는
+                # 곧 발행 실패다. 실패면 seen_here 에 넣지 않고 all_ok=False 로 워터마크 전진을 막아
+                # 다음 폴에서 재시도하게 한다(#10).
+                try:
+                    if self._ingest_thread(th, mid, text):
+                        seen_here.add(mid)
+                    else:
+                        all_ok = False
                 except Exception:
                     traceback.print_exc()
                     all_ok = False

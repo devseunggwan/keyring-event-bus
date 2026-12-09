@@ -312,16 +312,19 @@ check("L1 no plaintext fallback when survivor retained", 0, len(plaintext_posts)
 check("L1 survivor tracked under button", "m1",
       (stL1.get("result_msgs", {}).get("res:0:0", {}) or {}).get("message_id"))
 
-# L-2(대조군): 첫 POST 성공 → 다음 POST 실패 → 첫 메시지 DELETE 성공 → 평문 폴백 전송.
+# L-2: 첫 POST 성공 → 다음 POST 실패(일시 5xx) → 첫 메시지 DELETE 성공(전체 롤백).
+# #4: 일시 실패로 전부 되돌렸으면 평문 폴백(잘림)을 쓰지 않고 다음 폴에서 embed 전체를
+# 재전달한다 — 평문 없음, 추적 없음, 오프셋 미전진(deferred).
 stL2 = _q_state()
 posts, deletes, stL2 = stub_run_scripted(
     stL2, [{"task_id": "req-P", "status": "done", "summary": _long}], NOW,
     post_script=[(200, {"id": "m1"}), (500, {}), (200, {"id": "fb"})],
     delete_script=[(204, {})])  # 첫 메시지 삭제 성공
 plaintext_posts = [p for p in posts if "content" in (p.get("body") or {})]
-check("L2 plaintext fallback sent after full rollback", 1, len(plaintext_posts))
-check("L2 fallback tracked", "fb",
+check("L2 일시 실패 전체 롤백 → 평문 폴백 없음(#4)", 0, len(plaintext_posts))
+check("L2 추적 없음(재전달 대기)", None,
       (stL2.get("result_msgs", {}).get("res:0:0", {}) or {}).get("message_id"))
+check("L2 오프셋 미전진(다음 폴 재전달)", {}, stL2.get("result_offsets") or {})
 
 print("----")
 print(f"RESULT: pass={pass_n} fail={fail_n}")

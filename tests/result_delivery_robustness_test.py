@@ -20,7 +20,9 @@ import types
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
 os.environ.setdefault("DISCORD_BOT_TOKEN", "test-token")
-os.environ.setdefault("DISCORD_ASK_USER_ID", "1111")
+# #11: 셸 환경에 DISCORD_ASK_USER_ID 가 이미 다른 값으로 있어도 테스트가 흔들리지 않게
+# 강제로 맞춘다(setdefault 는 기존 값을 보존해, 브리지가 fixture 글을 거부할 수 있었다).
+os.environ["DISCORD_ASK_USER_ID"] = "1111"
 os.environ.setdefault("DISCORD_DECISION_CHANNEL", "q-keyring")
 os.environ.setdefault("RPK_BROKERS", "127.0.0.1:9092")
 
@@ -131,6 +133,17 @@ msgs, complete = b2._recent_thread_messages("T3")
 check("#6 HTTP 오류 → 수집 없음", 0, len(msgs))
 check("#6 HTTP 오류 → complete=False", False, complete)
 
+# #8: 워터마크 메시지가 삭제됐어도(== 로 못 맞춤) 숫자 id 로 at-or-below 에서 멈춘다.
+# API 는 최신→오래된 순. 워터마크 "10" 은 사라졌고 9,8 이 그 아래다 → 11만 수집하고 멈춘다.
+b8 = _B({"result_sweep_watermark": {"T8": "10"}})
+_stub_recent([(200, [{"id": "12"}, {"id": "11"}, {"id": "9"}, {"id": "8"}])])
+msgs8, complete8 = b8._recent_thread_messages("T8")
+check("#8 워터마크 삭제돼도 그 위(11,12)만 수집", ["11", "12"], [m["id"] for m in msgs8])
+check("#8 at-or-below 에서 정지 → complete", True, complete8)
+# #8: 자릿수가 다른 id 도 정수 비교로 정확히(문자열 비교면 '9' > '10' 로 오판).
+check("#8 _id_le 자릿수 다른 숫자 정확", True, db._id_le("9", "10"))
+check("#8 _id_le 위 값은 거짓", False, db._id_le("11", "10"))
+
 restore()
 
 
@@ -183,11 +196,12 @@ posts5, _, _, st5 = run_reply(
     st5,
     [{"task_id": "req-P", "status": "done", "summary": "짧은 결과1"},
      {"task_id": "req-P", "status": "done", "summary": "짧은 결과2"}],
-    post_script=[(500, {}), (500, {})],  # 첫 레코드: embed POST 실패 + 평문 폴백도 실패(일시)
+    post_script=[(500, {}), (500, {})],  # 첫 레코드: embed POST 실패(일시)
 )
 check("#5 뒤 레코드(결과2) 미처리", False,
       any("결과2" in (p.get("body", {}).get("content") or "") for p in posts5))
-check("#5 첫 레코드만 시도(embed+폴백 2회)", 2, len(posts5))
+# #4: 일시 실패(5xx)엔 평문 폴백을 쓰지 않고 embed 재전달만 미룬다 → 시도는 embed 1회뿐.
+check("#5 첫 레코드만 시도(embed 1회, 평문 폴백 없음)", 1, len(posts5))
 check("#5 오프셋 전진 안 함", {}, st5.get("result_offsets") or {})
 check("#5 replied 비어있음", [], st5.get("replied_results") or [])
 
@@ -248,18 +262,36 @@ check("#8 재부착 성공 → button_pending 해제", False, bool(rm8b.get("but
 # 3조각으로 갈리는 본문: 0,1 성공 후 2 실패. 이어 조각 1 은 지우기 성공(재전송 대상), 0(첫)은 남김.
 _long3 = "가나다라마바사 " * 3000
 stM1 = _req_state()
-postsM1, deletesM1, _, stM1 = run_reply(
-    stM1,
-    [{"task_id": "req-P", "status": "done", "summary": _long3}],
-    post_script=[(200, {"id": "m0"}), (200, {"id": "m1"}), (500, {})],  # 3번째 조각 실패
-    delete_script=[(204, {}), (500, {})],  # 이어 조각 m1 삭제 성공 → 첫 메시지 m0 삭제 실패
-)
+# #12: 재시도 대상이 정확히 messages[1:] 인지 비교하려고 이번 호출이 만든 embed 묶음을 캡처한다.
+_cap = {}
+_orig_build = db._build_result_embeds
+
+
+def _capture_build(*a, **k):
+    out = _orig_build(*a, **k)
+    _cap["messages"] = out
+    return out
+
+
+db._build_result_embeds = _capture_build
+try:
+    postsM1, deletesM1, _, stM1 = run_reply(
+        stM1,
+        [{"task_id": "req-P", "status": "done", "summary": _long3}],
+        post_script=[(200, {"id": "m0"}), (200, {"id": "m1"}), (500, {})],  # 3번째 조각 실패
+        delete_script=[(204, {}), (500, {})],  # 이어 조각 m1 삭제 성공 → 첫 메시지 m0 삭제 실패
+    )
+finally:
+    db._build_result_embeds = _orig_build
 pendM1 = stM1.get("pending_result_deliveries") or {}
 check("Major1 pending 등록", 1, len(pendM1))
 if pendM1:
     rec = list(pendM1.values())[0]
-    # 지운 이어 조각(원 messages[1]) + 실패한 messages[2] 이후가 재전송 목록에 있어야 한다.
-    check("Major1 지운 이어 조각 + 미전송 조각 재전송 대상(≥2)", True, len(rec.get("unsent") or []) >= 2)
+    msgs_full = _cap.get("messages") or []
+    check("Major1 embed 3조각 이상", True, len(msgs_full) >= 3)
+    # 지운 이어 조각(원 messages[1])부터 끝까지가 **정확히 순서대로** 재전송 대상이어야 한다
+    # (첫 메시지 messages[0] 은 보존되므로 재전송에 없어야 한다).
+    check("Major1 재전송 대상 = messages[1:] 정확 일치", msgs_full[1:], rec.get("unsent"))
 
 # ---------------------------------------------------------------- 2차 리뷰 Major3: pending 레코드 만나면 파티션 정지
 stM3 = _req_state()
@@ -318,6 +350,41 @@ try:
 finally:
     restore()
 check("Minor2 2차 스윕 재발행 0건(durable skip)", 0, len(bS.ingested))
+
+# ---------------------------------------------------------------- #9 gap 중 gateway-seen ID 를 seen_here 에 유지
+# 전역 seen_messages 에만 있던 id(u2)를 스윕이 건너뛰어도 seen_here 에 남겨, 500개 캐시에서
+# 밀려난 뒤 같은 갭이 다시 읽혀도 재발행되지 않아야 한다.
+bS9 = _SweepB({"channel_id": "PARENT", "result_threads": {"req-P": "TH"},
+               "result_sweep_watermark": {"TH": "old"},
+               "seen_messages": ["u2"], "result_sweep_seen": {}})  # u2 는 이미 gateway 가 봄
+
+
+def _fake_recent9(thread_id):
+    return ([{"id": "u1", "author": {"id": "1111"}, "content": "a"},
+             {"id": "u2", "author": {"id": "1111"}, "content": "b"}], False)
+
+
+bS9._recent_thread_messages = _fake_recent9
+db.api = lambda m, p, b=None: (200, [] if "/messages?limit=20" in p else ({} if "threads/active" in p else []))
+db.save_state = lambda s: None
+try:
+    bS9.sweep_channel()
+finally:
+    restore()
+# u1 만 새로 ingest, u2 는 전역 캐시에 있어 스킵되지만 seen_here 에는 남아야 한다.
+check("#9 전역 캐시 id(u2) 스킵 → ingest 1건(u1)", ["u1"], bS9.ingested)
+check("#9 건너뛴 u2 도 seen_here 에 보존", True,
+      "u2" in ((bS9.state.get("result_sweep_seen") or {}).get("TH") or []))
+# 전역 캐시에서 u2 가 밀려난 뒤 같은 갭을 다시 스윕해도 u2 는 재발행되지 않는다.
+bS9.state["seen_messages"] = []   # 전역 캐시 eviction 흉내
+bS9.ingested = []
+db.api = lambda m, p, b=None: (200, [] if "/messages?limit=20" in p else ({} if "threads/active" in p else []))
+db.save_state = lambda s: None
+try:
+    bS9.sweep_channel()
+finally:
+    restore()
+check("#9 캐시 eviction 후에도 u2 재발행 없음(seen_here)", 0, len([m for m in bS9.ingested if m == "u2"]))
 
 print("----")
 print(f"RESULT: pass={pass_n} fail={fail_n}")

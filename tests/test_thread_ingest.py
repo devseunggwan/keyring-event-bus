@@ -66,6 +66,7 @@ class Harness:
 
     def _fake_produce(self, topic, payload):
         self.produced.append((topic, payload))
+        return True  # #10: 발행 성공 반환(실패 시 False 로 바꿔 재시도 경로를 검증)
 
     def _fake_api(self, method, path, body=None):
         self.api_calls.append((method, path))
@@ -193,6 +194,35 @@ h = Harness(base_state())
 h.bridge.on_message(msg(RESULT_THREAD, "1111111111111111111", "봇 글", bot=True))
 h.bridge.on_message(msg(RESULT_THREAD, "2222222222222222222", "타인 글", uid="9999"))
 check("6a 봇·타인 글은 발행 안 함", len(h.tasks()) == 0, h.tasks())
+h.close()
+
+
+# ---------------------------------------------------------------- 7) #10 발행 실패 시 미기록·재시도
+h = Harness(base_state())
+_fail_mid = "7000000000000000007"
+# produce 가 실패(False)하도록 잠시 바꾼다.
+_orig_fake = h._fake_produce
+
+
+def _failing_produce(topic, payload):
+    _orig_fake(topic, payload)
+    return False
+
+
+db.produce = _failing_produce
+try:
+    h.bridge.on_message(msg(RESULT_THREAD, _fail_mid, "발행 실패할 후속"))
+finally:
+    db.produce = h._fake_produce
+# 발행은 시도됐지만 성공하지 않았으니 seen 에 기록되면 안 된다(다음 폴 재시도 대상).
+check("7a 발행 실패 → seen_messages 에 미기록", _fail_mid not in (h.bridge.state.get("seen_messages") or []),
+      h.bridge.state.get("seen_messages"))
+# 같은 메시지를 다시 넣으면(발행 성공으로 바뀐 뒤) 정상 발행된다 = 재시도가 실제로 된다.
+_before = len(h.tasks())
+h.bridge.on_message(msg(RESULT_THREAD, _fail_mid, "발행 실패할 후속"))
+check("7b 재시도 시 정상 발행", len(h.tasks()) == _before + 1, h.tasks())
+check("7c 성공 후 seen 에 기록", _fail_mid in (h.bridge.state.get("seen_messages") or []),
+      h.bridge.state.get("seen_messages"))
 h.close()
 
 

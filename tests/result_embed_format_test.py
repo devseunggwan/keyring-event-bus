@@ -96,6 +96,12 @@ check("B done 색", 0x2ECC71, db._status_color("done"))
 check("B needs_user 색", 0xF1C40F, db._status_color("needs_user"))
 check("B failed 색", 0xE74C3C, db._status_color("failed"))
 
+# ---- B2. 비문자열 status 도 예외 없이 알 수 없는 상태로 정규화한다(CodeRabbit #1) ----
+ok("B2 숫자 status 예외 없음 → 기본 done", db._result_status_key(1) == "done", repr(db._result_status_key(1)))
+ok("B2 None status 예외 없음 → 기본 done", db._result_status_key(None) == "done", repr(db._result_status_key(None)))
+ok("B2 문자열 status 는 trim/lower 유지", db._result_status_key("  DONE ") == "done",
+   repr(db._result_status_key("  DONE ")))
+
 # ---- C. 짧은 결과 ----
 msgs = db._build_result_embeds("done", False, "✅ 짧은 결과", "한 줄 요약입니다.")
 check("C 메시지 1개", 1, len(msgs))
@@ -234,6 +240,26 @@ orig_body = trim_src.replace("```", "").replace("\n", "")
 joined_body = "".join(c.replace("```", "").replace("\n", "") for c in tchunks)
 ok("P 글자 보존(중복·유실 없음)", joined_body == orig_body,
    f"orig={len(orig_body)} got={len(joined_body)}")
+
+# ---- Q. 인라인 백틱은 펜스로 오판하지 않는다(CodeRabbit #2, 줄 단위 카운트) ----
+# 산문 속 ```(인라인)은 펜스가 아니다 → 열림으로 세지 않는다.
+ok("Q 인라인 백틱 산문 → 펜스 열림 아님",
+   db._fence_open_after("Use three backticks (```) in the example.", False) is False)
+# 진짜 펜스 줄은 열림으로 센다.
+ok("Q 진짜 펜스 줄 → 열림", db._fence_open_after("```", False) is True)
+# 열린 상태에서 닫는 펜스 줄을 만나면 닫힌다.
+ok("Q 열린 상태 + 닫는 펜스 줄 → 닫힘", db._fence_open_after("```", True) is False)
+# 여러 줄: 열고 닫으면 최종 닫힘.
+ok("Q 열고 닫은 여러 줄 → 닫힘", db._fence_open_after("```\ncode\n```", False) is False)
+# 앞 공백 있는 펜스 줄도 펜스로 인정.
+ok("Q 들여쓰기 펜스 줄 → 열림", db._fence_open_after("   ```", False) is True)
+
+# ---- R. 코드블록이 열린 채 이어지면 다음 코드 줄 들여쓰기를 보존한다(CodeRabbit #3) ----
+# 첫 청크를 채우는 긴 코드 줄 뒤에 4칸 들여쓰기 코드 줄이 온다. 재개한 청크에서 들여쓰기가 살아야.
+r_src = "```\n" + ("x" * 250) + "\n    indented_code()\n```"
+r_chunks = db._split_text_on_boundary(r_src, 200)
+r_joined = "".join(r_chunks)
+ok("R 들여쓰기 코드 줄 보존", "    indented_code()" in r_joined, repr(r_joined[-60:]))
 
 print(f"\n{pass_n} passed, {fail_n} failed")
 sys.exit(1 if fail_n else 0)
