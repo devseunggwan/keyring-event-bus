@@ -34,6 +34,21 @@ check "unverified → 미기록" "0" "$N2"
 # 3) 탐지 살아있음: 그 레코드(status=dispatched, 결과 없음)가 유예 넘기면 적발.
 SD="$TMP/sd"; mkdir -p "$SD"
 : > "$SD/results.jsonl"; : > "$SD/dec.jsonl"; : > "$SD/ce.jsonl"; : > "$SD/cc.jsonl"
+# '지금'을 레코드의 dispatched_at + 1시간으로 잡는다. 고정 날짜를 쓰면 그 날짜가
+# 실제 오늘보다 과거가 되는 순간 나이가 음수가 되어(age < grace) 적발되지 않는다.
+# 테스트가 달력에 의존하지 않도록 레코드에서 시각을 읽어 상대값으로 만든다.
+DISPATCHED_AT="$(jq -r 'select(.task_id=="task-status-1") | .dispatched_at' "$ROW" 2>/dev/null | head -1)"
+NOW_PLUS_1H="$(python3 - "$DISPATCHED_AT" <<'PYEOF'
+import sys
+from datetime import datetime, timedelta
+try:
+    dt = datetime.fromisoformat(sys.argv[1])
+except Exception:
+    sys.exit(1)
+print((dt + timedelta(hours=1)).isoformat())
+PYEOF
+)"
+check "테스트 기준시각 계산" "yes" "$([[ -n "$NOW_PLUS_1H" ]] && echo yes || echo no)"
 OUT=$(env KEYRING_BUS_ROOT="$ROOT" MISSING_RESULT_STATE_DIR="$SD" \
   MISSING_RESULT_DISPATCHED_FILE="$ROW" \
   MISSING_RESULT_RESULTS_FILE="$SD/results.jsonl" \
@@ -41,7 +56,7 @@ OUT=$(env KEYRING_BUS_ROOT="$ROOT" MISSING_RESULT_STATE_DIR="$SD" \
   MISSING_RESULT_CHAT_EVENTS_FILE="$SD/ce.jsonl" \
   MISSING_RESULT_CHAT_CLOSED_FILE="$SD/cc.jsonl" \
   MISSING_RESULT_ALERTS_FILE="$SD/seen" \
-  MISSING_RESULT_GRACE_SECS="0" MISSING_RESULT_NOW="2026-12-07T12:00:00+09:00" \
+  MISSING_RESULT_GRACE_SECS="0" MISSING_RESULT_NOW="$NOW_PLUS_1H" \
   python3 "$SCAN" 2>&1)
 check "status=dispatched+결과없음+유예초과 → 적발" "yes" \
   "$(printf '%s' "$OUT" | grep -q 'MISSING task-status-1' && echo yes || echo no)"
@@ -55,7 +70,7 @@ OUT2=$(env KEYRING_BUS_ROOT="$ROOT" MISSING_RESULT_STATE_DIR="$SD" \
   MISSING_RESULT_CHAT_EVENTS_FILE="$SD/ce.jsonl" \
   MISSING_RESULT_CHAT_CLOSED_FILE="$SD/cc.jsonl" \
   MISSING_RESULT_ALERTS_FILE="$SD/seen" \
-  MISSING_RESULT_GRACE_SECS="0" MISSING_RESULT_NOW="2026-12-07T12:00:00+09:00" \
+  MISSING_RESULT_GRACE_SECS="0" MISSING_RESULT_NOW="$NOW_PLUS_1H" \
   python3 "$SCAN" 2>&1)
 check "결과 발행 → 후보에서 빠짐" "no" \
   "$(printf '%s' "$OUT2" | grep -q 'MISSING task-status-1' && echo yes || echo no)"
