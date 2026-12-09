@@ -302,7 +302,10 @@ def stub_run_scripted(state, results, now, post_script, delete_script):
 def _q_state():
     return {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
             "questions": {"req-P": {
+                # #26 이후 결과 답장은 질문 스레드가 아니라 **부모 채널**로 간다(스레드는 5분 뒤
+                # 삭제돼 버튼이 사라지므로). 부모를 못 찾으면 스킵하므로 fixture 에 parent_id 를 준다.
                 "task_id": "req-P", "thread_id": "t-P", "channel_id": "t-P",
+                "parent_id": "PARENT-P",
                 "message_id": "q", "num": 9, "title": "partial", "answered": True,
                 "cleaned": False, "result_pending": True, "hold_until": NOW + 1800}}}
 
