@@ -255,6 +255,89 @@ check("K result_pending set", True, kq.get("result_pending"))
 check("K hold_until set", True, kq.get("hold_until") is not None)
 check("K cleanup_due cleared", None, kq.get("cleanup_due"))
 
+
+# ---- L. 부분 전송 롤백 경로(스크립트 응답) — CodeRabbit #9 ----
+def stub_run_scripted(state, results, now, post_script, delete_script):
+    """POST/DELETE 응답을 순서대로 스크립팅해 _reply_result_sync 1회 실행.
+
+    post_script: /messages POST 호출마다 꺼낼 (code, body) 리스트.
+    delete_script: DELETE 호출마다 꺼낼 (code, body) 리스트.
+    """
+    posts = []
+    deletes = []
+    post_q = list(post_script)
+    del_q = list(delete_script)
+
+    def fake_consume_new(topic, offsets):
+        return [{"partition": 0, "offset": i, "parsed": r} for i, r in enumerate(results)]
+
+    def fake_api(method, path, body=None):
+        if method == "POST" and path.startswith("/channels/") and path.endswith("/messages"):
+            posts.append({"path": path, "body": body})
+            return post_q.pop(0) if post_q else (200, {"id": "extra"})
+        if method == "DELETE":
+            deletes.append(path)
+            return del_q.pop(0) if del_q else (204, {})
+        if method == "PATCH":
+            return 200, {}
+        if method == "GET":
+            return 200, {"id": path.rsplit("/", 1)[-1]}
+        return 200, {}
+
+    db.consume_new = fake_consume_new
+    db.api = fake_api
+    db.save_state = lambda s: None
+    real_time = db.time.time
+    db.time.time = lambda: now
+    try:
+        db._reply_result_sync(state)
+    finally:
+        db.consume_new = _orig_consume_new
+        db.api = _orig_api
+        db.save_state = _orig_save
+        db.time.time = real_time
+    return posts, deletes, state
+
+
+def _q_state():
+    return {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
+            "questions": {"req-P": {
+                # #26 이후 결과 답장은 질문 스레드가 아니라 **부모 채널**로 간다(스레드는 5분 뒤
+                # 삭제돼 버튼이 사라지므로). 부모를 못 찾으면 스킵하므로 fixture 에 parent_id 를 준다.
+                "task_id": "req-P", "thread_id": "t-P", "channel_id": "t-P",
+                "parent_id": "PARENT-P",
+                "message_id": "q", "num": 9, "title": "partial", "answered": True,
+                "cleaned": False, "result_pending": True, "hold_until": NOW + 1800}}}
+
+
+# 여러 메시지로 갈라지는 긴 본문(2개 이상 POST 가 나가게).
+_long = "가나다라마바사 " * 3000
+
+# L-1: 첫 POST 성공 → 다음 POST 실패 → 첫 메시지 DELETE 실패 → 평문 폴백 금지, 생존 id 추적.
+stL1 = _q_state()
+posts, deletes, stL1 = stub_run_scripted(
+    stL1, [{"task_id": "req-P", "status": "done", "summary": _long}], NOW,
+    post_script=[(200, {"id": "m1"}), (500, {})],
+    delete_script=[(500, {})])  # 첫 메시지 삭제 실패
+plaintext_posts = [p for p in posts if "content" in (p.get("body") or {})]
+check("L1 no plaintext fallback when survivor retained", 0, len(plaintext_posts))
+check("L1 survivor tracked under button", "m1",
+      (stL1.get("result_msgs", {}).get("res:0:0", {}) or {}).get("message_id"))
+
+# L-2: 첫 POST 성공 → 다음 POST 실패(일시 5xx) → 첫 메시지 DELETE 성공(전체 롤백).
+# #4: 일시 실패로 전부 되돌렸으면 평문 폴백(잘림)을 쓰지 않고 다음 폴에서 embed 전체를
+# 재전달한다 — 평문 없음, 추적 없음, 오프셋 미전진(deferred).
+stL2 = _q_state()
+posts, deletes, stL2 = stub_run_scripted(
+    stL2, [{"task_id": "req-P", "status": "done", "summary": _long}], NOW,
+    post_script=[(200, {"id": "m1"}), (500, {}), (200, {"id": "fb"})],
+    delete_script=[(204, {})])  # 첫 메시지 삭제 성공
+plaintext_posts = [p for p in posts if "content" in (p.get("body") or {})]
+check("L2 일시 실패 전체 롤백 → 평문 폴백 없음(#4)", 0, len(plaintext_posts))
+check("L2 추적 없음(재전달 대기)", None,
+      (stL2.get("result_msgs", {}).get("res:0:0", {}) or {}).get("message_id"))
+check("L2 오프셋 미전진(다음 폴 재전달)", {}, stL2.get("result_offsets") or {})
+
 print("----")
 print(f"RESULT: pass={pass_n} fail={fail_n}")
 sys.exit(0 if fail_n == 0 else 1)
