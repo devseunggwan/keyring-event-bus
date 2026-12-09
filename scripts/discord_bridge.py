@@ -1027,6 +1027,13 @@ def _result_thread_for(state: dict, tid: str, req_msg: dict) -> str | None:
                    {"name": name, "auto_archive_duration": 10080})
     if code in (200, 201) and isinstance(th, dict) and th.get("id"):
         rthreads[tid] = th["id"]
+        # 2차리뷰 Major2: 새 스레드는 **생성 시점(시작 메시지)** 을 복구 경계로 삼는다. 메시지로
+        # 만든 스레드의 시작 메시지 id 는 req_msg["message_id"] 이고, 그것을 워터마크로 두면 첫
+        # sweep 이 시작 메시지에서 멈춰 그 뒤에 도착한 사용자 후속 글을 빠짐없이 ingest 한다
+        # (후속 글이 '최신 기준선'으로 흡수돼 스킵되는 일 방지). 시작 메시지(사용자 원 요청)는
+        # 후속으로 재발행하지 않는다. 레거시 스레드(워터마크 없음)는 첫 스캔 기준선 로직을 쓴다.
+        wm = state.setdefault("result_sweep_watermark", {})
+        wm.setdefault(th["id"], str(req_msg["message_id"]))
         save_state(state)
         print(f"result thread created {tid} -> {th['id']}", flush=True)
         return th["id"]
@@ -1133,8 +1140,10 @@ def _reply_result_sync(state: dict) -> None:
             continue
         # #7: 이미 일부 조각만 전달돼 pending 으로 미뤄 둔 레코드는 여기서 다시 처리하지 않는다
         #     (오프셋을 안 전진시켰으므로 consume 이 같은 레코드를 다시 준다 — 첫 조각 중복 게시 방지).
-        #     나머지 조각은 _retry_pending_results 가 이어 붙인다.
+        #     나머지 조각은 _retry_pending_results 가 이어 붙인다. 이 파티션은 여기서 멈춰
+        #     뒤 레코드가 pending 레코드를 건너뛰고 오프셋을 전진시키지 않게 한다(2차리뷰 Major3).
         if f"res:{part}:{rec.get('offset')}" in pending:
+            halted_parts.add(part)
             continue
         nxt = int(rec.get("offset", 0)) + 1
         res = rec.get("parsed") or {}
@@ -1268,30 +1277,40 @@ def _reply_result_sync(state: dict) -> None:
                     sent_first = mmsg
             if failed_post:
                 # 평문 폴백 전에 이미 전송한 조각을 되돌린다.
-                # #7: 이어지는 조각(continuation)을 **먼저** 지운다. 이어지는 조각 중
-                # 하나라도 못 지우면, 버튼·추적이 실릴 첫 메시지는 **남겨** 둔다(고아가 된
-                # 버튼 없는 조각만 남는 상황 방지). 모두 지울 수 있으면 첫 메시지까지 지우고
-                # 평문으로 폴백한다.
+                # #7: 이어지는 조각(continuation)을 지운다. 하나라도 못 지우면, 버튼·추적이 실릴
+                # 첫 메시지는 **남겨** 둔다(고아가 된 버튼 없는 조각만 남는 상황 방지). 모두 지울 수
+                # 있으면 첫 메시지까지 지우고 평문으로 폴백한다.
+                #
+                # 2차리뷰 Major1(순서 보존): 이어 조각을 **뒤에서부터** 지우고 첫 실패에서 멈춘다.
+                # 이러면 살아남는 조각은 항상 연속 접두(sent_ids[0..k])이고, 재전송 대상은 연속
+                # 접미(messages[k+1:])가 되어, 지운 조각을 나중에 다시 붙여도 원래 순서가 유지된다.
+                # (앞에서부터 지우고 일부만 실패하면 살아남은 조각과 재전송 조각이 뒤섞여 순서가 깨졌다.)
                 first_id = sent_ids[0] if sent_ids else None
-                cont_ids = sent_ids[1:]
-                failed_conts: list[str] = []
-                for mid in cont_ids:
+                survivors = list(sent_ids)          # 아직 지우지 않은 상태(전부 살아있음)에서 시작
+                deleted_from = len(sent_ids)        # 이 인덱스부터는 지워져 재전송 필요(없으면 len)
+                for idx in range(len(sent_ids) - 1, 0, -1):  # m_{last} → m1 (m0 은 마지막에 별도 처리)
+                    mid = sent_ids[idx]
                     dcode, _ = api("DELETE", f"/channels/{target_ch}/messages/{mid}")
                     if dcode not in (200, 204, 404):
-                        failed_conts.append(mid)
-                # 이번에 못 올린(미전송) 조각들 — 다음 폴에서 이어 붙인다(#7).
-                unsent_chunks = messages[failed_mi:] if failed_mi >= 0 else list(messages)
-                if failed_conts:
-                    # 이어지는 조각 일부가 남았다 → 첫 메시지를 보존해 버튼·추적을 살린다.
-                    survivors = ([first_id] if first_id else []) + failed_conts
+                        # 이 조각 삭제 실패 → 여기서 멈춘다. 이 조각과 그 앞은 전부 살아남는다.
+                        deleted_from = idx + 1
+                        survivors = sent_ids[:idx + 1]
+                        break
+                    deleted_from = idx
+                    survivors = sent_ids[:idx]
+                # 재전송 대상 = 지워진 이어 조각 + 애초에 못 올린 조각(연속 접미). 순서 유지.
+                unsent_chunks = messages[deleted_from:] if deleted_from < len(messages) else []
+                if len(survivors) > 1:
+                    # 이어 조각 일부가 살아남았다(첫 메시지 + 이어 조각) → 첫 메시지를 보존해
+                    # 버튼·추적을 살리고, 지워진/미전송 조각만 다음 폴에 이어 붙인다.
                     print(f"partial result retained {tid}: messages={survivors}; no plaintext fallback", flush=True)
                     retained = True
                     sent_ids = survivors
                     sent_first = {"id": survivors[0]}
                     messages = []
                     partial = {"unsent": unsent_chunks}
-                else:
-                    # 이어지는 조각은 모두 지웠다 → 첫 메시지도 지우고 평문 폴백.
+                elif survivors:
+                    # 이어 조각은 모두 지웠고 첫 메시지만 남았다 → 첫 메시지도 지워 평문 폴백 시도.
                     if first_id:
                         dcode, _ = api("DELETE", f"/channels/{target_ch}/messages/{first_id}")
                         if dcode not in (200, 204, 404):
@@ -1305,6 +1324,10 @@ def _reply_result_sync(state: dict) -> None:
                     if not retained:
                         messages = None
                         sent_first = None
+                else:
+                    # 첫 메시지도 못 올렸다(이상 상태) → 평문 폴백.
+                    messages = None
+                    sent_first = None
 
         if not messages and not retained:
             content = _result_plaintext_fallback(tid, status, summary, matched_key, is_suffix)
@@ -1364,6 +1387,10 @@ def _reply_result_sync(state: dict) -> None:
                     "sent_ids": list(sent_ids),
                     "created_at": int(time.time()),
                 })
+                # 2차리뷰 Minor1: 질문 스레드에 답장 중이었다면 그 스레드 id 를 저장해,
+                # 재시도 완료 시 질문 수명(cleanup_due·result_pending)을 정상 마무리한다.
+                if thread_q_meta is not None and thread_q_meta.get("answered"):
+                    partial["q_thread_id"] = target_ch
                 state.setdefault("pending_result_deliveries", {})[button_cid] = partial
                 halted_parts.add(part)
                 save_state(state)
@@ -1436,6 +1463,16 @@ def _retry_pending_results(state: dict) -> None:
             state["replied_results"] = replied[-500:]
         if part and rec.get("nxt") is not None:
             offs[part] = rec["nxt"]
+        # 2차리뷰 Minor1: 질문 스레드 답장이었으면 재시도 완료 시 질문 수명을 정상 마무리한다
+        # (정상 경로의 cleanup_due 설정·result_pending 해제·hold_until 제거와 동일).
+        q_tid = rec.get("q_thread_id")
+        if q_tid:
+            for q in (state.get("questions") or {}).values():
+                if str(q.get("thread_id")) == str(q_tid) and q.get("answered"):
+                    q["cleanup_due"] = int(time.time()) + THREAD_CLEANUP_SECS
+                    q["result_pending"] = False
+                    q.pop("hold_until", None)
+                    break
         save_state(state)
         print(f"partial result completed {key}: all chunks delivered", flush=True)
 
@@ -2376,6 +2413,11 @@ class Bridge:
                     print(f"sweep thread {th}: baseline watermark set to {tmsgs[0]['id']} (no history ingest)", flush=True)
                 continue
             all_ok = True
+            # 2차리뷰 Minor2: 불완전 스윕에서 ingest 한 메시지 id 를 스레드별로 durable 하게 남긴다.
+            # seen_messages 는 전역 500개 롤링 캐시라, 갭이 500개를 넘으면 오래된 id 가 밀려나
+            # 다음 스윕에서 같은 글이 재발행된다. 스윕 완료(워터마크 전진) 전까지 이 목록으로 중복을 막는다.
+            sweep_seen = self.state.setdefault("result_sweep_seen", {})
+            seen_here = set(sweep_seen.get(th) or [])
             for m in tmsgs:
                 a = m.get("author") or {}
                 if a.get("bot") or str(a.get("id")) != str(USER_ID):
@@ -2384,12 +2426,13 @@ class Bridge:
                 text = (m.get("content") or "").strip()
                 if not mid or not text:
                     continue
-                if mid in (self.state.get("seen_messages") or []):
+                if mid in (self.state.get("seen_messages") or []) or mid in seen_here:
                     continue
                 # _ingest_thread 는 성공 시 True, 이미 본 메시지/빈 글이면 False 를 준다.
                 # False 는 '발행 못 함'이 아니라 '처리할 필요 없음'이므로 실패로 보지 않는다.
                 try:
                     self._ingest_thread(th, mid, text)
+                    seen_here.add(mid)
                 except Exception:
                     traceback.print_exc()
                     all_ok = False
@@ -2397,7 +2440,10 @@ class Bridge:
             # collected[0] 이 이번에 본 가장 최신 메시지(오름차순의 마지막).
             if complete and all_ok:
                 watermarks[th] = tmsgs[-1].get("id")
+                sweep_seen.pop(th, None)  # 워터마크가 갭을 덮었으니 durable 스킵 목록은 비운다
             else:
+                # 불완전: 이번에 ingest 한 id 를 durable 하게 보존해 다음 스윕의 재발행을 막는다.
+                sweep_seen[th] = list(seen_here)[-5000:]
                 print(f"sweep thread {th}: incomplete scan (complete={complete}, ok={all_ok}) — watermark preserved", flush=True)
         save_state(self.state)  # 워터마크(result_sweep_watermark) 저장
 

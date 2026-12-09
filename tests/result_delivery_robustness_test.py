@@ -19,6 +19,11 @@ import types
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 
+os.environ.setdefault("DISCORD_BOT_TOKEN", "test-token")
+os.environ.setdefault("DISCORD_ASK_USER_ID", "1111")
+os.environ.setdefault("DISCORD_DECISION_CHANNEL", "q-keyring")
+os.environ.setdefault("RPK_BROKERS", "127.0.0.1:9092")
+
 try:  # pragma: no cover
     import websockets  # noqa: F401
 except ModuleNotFoundError:  # pragma: no cover
@@ -238,6 +243,81 @@ finally:
     restore()
 rm8b = (st8.get("result_msgs") or {}).get("res:0:0") or {}
 check("#8 재부착 성공 → button_pending 해제", False, bool(rm8b.get("button_pending")))
+
+# ---------------------------------------------------------------- 2차 리뷰 Major1: 롤백 시 지운 이어 조각 재전송
+# 3조각으로 갈리는 본문: 0,1 성공 후 2 실패. 이어 조각 1 은 지우기 성공(재전송 대상), 0(첫)은 남김.
+_long3 = "가나다라마바사 " * 3000
+stM1 = _req_state()
+postsM1, deletesM1, _, stM1 = run_reply(
+    stM1,
+    [{"task_id": "req-P", "status": "done", "summary": _long3}],
+    post_script=[(200, {"id": "m0"}), (200, {"id": "m1"}), (500, {})],  # 3번째 조각 실패
+    delete_script=[(204, {}), (500, {})],  # 이어 조각 m1 삭제 성공 → 첫 메시지 m0 삭제 실패
+)
+pendM1 = stM1.get("pending_result_deliveries") or {}
+check("Major1 pending 등록", 1, len(pendM1))
+if pendM1:
+    rec = list(pendM1.values())[0]
+    # 지운 이어 조각(원 messages[1]) + 실패한 messages[2] 이후가 재전송 목록에 있어야 한다.
+    check("Major1 지운 이어 조각 + 미전송 조각 재전송 대상(≥2)", True, len(rec.get("unsent") or []) >= 2)
+
+# ---------------------------------------------------------------- 2차 리뷰 Major3: pending 레코드 만나면 파티션 정지
+stM3 = _req_state()
+# res:0:0 을 pending 으로 미리 심어 두고, 같은 파티션의 0:1 이 뒤따르게 한다.
+stM3["pending_result_deliveries"] = {"res:0:0": {"part": "0", "nxt": 1, "key": "0:0",
+                                                  "channel_id": "CH", "unsent": [[{"description": "x"}]],
+                                                  "sent_ids": [], "created_at": NOW}}
+postsM3, _, _, stM3 = run_reply(
+    stM3,
+    [{"task_id": "req-P", "status": "done", "summary": "r0"},
+     {"task_id": "req-P", "status": "done", "summary": "r1"}],
+    post_script=[(200, {"id": "x"})],
+)
+check("Major3 pending 레코드 재처리 안 함(0:1 도 미처리)", False,
+      any("r1" in str(p.get("body")) for p in postsM3))
+check("Major3 오프셋 미전진", {}, stM3.get("result_offsets") or {})
+
+# ---------------------------------------------------------------- 2차 리뷰 Minor2: 불완전 스윕 durable 재발행 방지
+class _SweepB:
+    def __init__(self, state):
+        self.state = state
+        self.ingested = []
+    _recent_thread_messages = db.Bridge._recent_thread_messages
+    sweep_channel = db.Bridge.sweep_channel
+    def _ingest_thread(self, ch, mid, text):
+        self.ingested.append(mid)
+        return True
+
+# 워터마크는 있으나 페이지 상한(50) 미도달로 complete=False 가 되는 상황을 흉내: HTTP 오류 페이지.
+bS = _SweepB({"channel_id": "PARENT", "result_threads": {"req-P": "TH"},
+              "result_sweep_watermark": {"TH": "old"},
+              "seen_messages": [], "result_sweep_seen": {}})
+# _recent_thread_messages 를 스텁: 3개 사용자 글을 돌려주되 complete=False.
+def _fake_recent(thread_id):
+    return ([{"id": "u1", "author": {"id": "1111"}, "content": "a"},
+             {"id": "u2", "author": {"id": "1111"}, "content": "b"},
+             {"id": "u3", "author": {"id": "1111"}, "content": "c"}], False)
+bS._recent_thread_messages = _fake_recent
+# sweep_channel 의 1·2 단계 API 스텁(부모 채널/스레드 목록은 빈 응답).
+db.api = lambda m, p, b=None: (200, [] if "/messages?limit=20" in p else ({} if "threads/active" in p else []))
+db.save_state = lambda s: None
+try:
+    bS.sweep_channel()
+finally:
+    restore()
+check("Minor2 1차 스윕 ingest 3건", 3, len(bS.ingested))
+check("Minor2 불완전 → durable 스킵 목록 저장", True,
+      bool((bS.state.get("result_sweep_seen") or {}).get("TH")))
+check("Minor2 워터마크 미전진", "old", (bS.state.get("result_sweep_watermark") or {}).get("TH"))
+# 2차 스윕: 같은 3건이 다시 와도 durable 목록으로 재발행 안 함.
+bS.ingested = []
+db.api = lambda m, p, b=None: (200, [] if "/messages?limit=20" in p else ({} if "threads/active" in p else []))
+db.save_state = lambda s: None
+try:
+    bS.sweep_channel()
+finally:
+    restore()
+check("Minor2 2차 스윕 재발행 0건(durable skip)", 0, len(bS.ingested))
 
 print("----")
 print(f"RESULT: pass={pass_n} fail={fail_n}")
