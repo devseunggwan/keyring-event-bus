@@ -823,8 +823,14 @@ def _split_text_on_boundary(text: str, limit: int) -> list[str]:
             e = cut
             while e < len(rest) and rest[e] == "`":
                 e += 1
-            if e - k >= 3:
+            # #1: 물린 위치가 0 이 되면 rest 가 전진하지 못해 무한 루프·빈 청크가 된다.
+            # 백틱 묶음이 rest 맨 앞까지 닿아(k==0) 0 으로 물릴 상황이면 펜스 정렬을 포기하고
+            # 원래 cut 을 유지한다(진행 보장이 펜스 보존보다 우선).
+            if e - k >= 3 and k > 0:
                 cut = k
+        # 어떤 경로로도 cut 이 0 이하가 되지 않게 보장한다(빈 청크·무한 루프 방지).
+        if cut <= 0:
+            cut = max(1, min(budget, len(rest)))
         chunk = rest[:cut]
         raw = chunk.rstrip()
         opens_next = reopen ^ (raw.count("```") % 2 == 1)
@@ -833,6 +839,9 @@ def _split_text_on_boundary(text: str, limit: int) -> list[str]:
         if len(piece) > limit:
             overflow = len(piece) - limit
             cut = max(0, cut - overflow)
+            # #1: 다시 자른 cut 이 0 이 되면 rest 가 전진하지 못한다. 최소 1자는 소비한다.
+            if cut <= 0:
+                cut = 1
             raw = rest[:cut].rstrip()
             opens_next = reopen ^ (raw.count("```") % 2 == 1)
             piece = prefix + raw + ("\n```" if opens_next else "")
@@ -1114,8 +1123,19 @@ def _reply_result_sync(state: dict) -> None:
     offs = state.setdefault("result_offsets", {})
     reqs = state.setdefault("requests", {})
     replied = state.setdefault("replied_results", [])
+    halted_parts: set[str] = set()  # 이번 폴에서 일시 실패로 멈춘 파티션(#5)
+    pending = state.get("pending_result_deliveries") or {}
     for rec in consume_new("orchestration.results", offs):
         part = str(rec.get("partition"))
+        # #5: 앞 레코드가 일시 실패로 전달 보류됐으면 그 파티션의 뒤 레코드는 처리하지 않는다.
+        #     (뒤 레코드가 오프셋을 실패 지점 너머로 전진시켜 앞 결과를 영구 유실하는 것을 막는다.)
+        if part in halted_parts:
+            continue
+        # #7: 이미 일부 조각만 전달돼 pending 으로 미뤄 둔 레코드는 여기서 다시 처리하지 않는다
+        #     (오프셋을 안 전진시켰으므로 consume 이 같은 레코드를 다시 준다 — 첫 조각 중복 게시 방지).
+        #     나머지 조각은 _retry_pending_results 가 이어 붙인다.
+        if f"res:{part}:{rec.get('offset')}" in pending:
+            continue
         nxt = int(rec.get("offset", 0)) + 1
         res = rec.get("parsed") or {}
         tid = res.get("task_id") or ""
@@ -1226,8 +1246,10 @@ def _reply_result_sync(state: dict) -> None:
         sent_ids: list[str] = []
         retained = False   # 삭제 실패로 남은 조각을 추적으로 유지(평문 폴백 금지, #10)
         retryable = False  # 이번 폴에서 전달을 못 끝냄(429/5xx) → 오프셋 전진 보류(#4)
+        partial = None     # #7: 일부 조각만 전달됨 → 미전송 조각을 다음 폴로 미룸(답장 완료 처리 금지)
         if messages:
             failed_post = False
+            failed_mi = -1
             for mi, embeds in enumerate(messages):
                 # 확인 버튼은 조각을 다 올린 뒤 첫 메시지에 PATCH 로 붙인다(#2):
                 # 게시 도중 클릭이 와도 result_msgs 가 이미 완전한 묶음을 갖고 있다.
@@ -1238,6 +1260,7 @@ def _reply_result_sync(state: dict) -> None:
                 print(f"replied result {tid} -> {mcode} (thread {target_ch}, embed msg {mi})", flush=True)
                 if mcode not in (200, 201) or not isinstance(mmsg, dict) or not mmsg.get("id"):
                     failed_post = True
+                    failed_mi = mi
                     retryable = rl or mcode == 429 or (isinstance(mcode, int) and mcode >= 500)
                     break
                 sent_ids.append(str(mmsg["id"]))
@@ -1256,6 +1279,8 @@ def _reply_result_sync(state: dict) -> None:
                     dcode, _ = api("DELETE", f"/channels/{target_ch}/messages/{mid}")
                     if dcode not in (200, 204, 404):
                         failed_conts.append(mid)
+                # 이번에 못 올린(미전송) 조각들 — 다음 폴에서 이어 붙인다(#7).
+                unsent_chunks = messages[failed_mi:] if failed_mi >= 0 else list(messages)
                 if failed_conts:
                     # 이어지는 조각 일부가 남았다 → 첫 메시지를 보존해 버튼·추적을 살린다.
                     survivors = ([first_id] if first_id else []) + failed_conts
@@ -1264,6 +1289,7 @@ def _reply_result_sync(state: dict) -> None:
                     sent_ids = survivors
                     sent_first = {"id": survivors[0]}
                     messages = []
+                    partial = {"unsent": unsent_chunks}
                 else:
                     # 이어지는 조각은 모두 지웠다 → 첫 메시지도 지우고 평문 폴백.
                     if first_id:
@@ -1275,6 +1301,7 @@ def _reply_result_sync(state: dict) -> None:
                             sent_ids = [first_id]
                             sent_first = {"id": first_id}
                             messages = []
+                            partial = {"unsent": unsent_chunks}
                     if not retained:
                         messages = None
                         sent_first = None
@@ -1298,18 +1325,20 @@ def _reply_result_sync(state: dict) -> None:
         # 다음 폴에서 재시도한다(조용한 유실 방지, #4). 영구 실패(4xx 등)는 전진한다.
         if sent_first is None and retryable:
             print(f"result {tid}: delivery deferred (transient failure), will retry next poll", flush=True)
+            # #5: 이 파티션은 여기서 멈춘다 — 뒤 레코드가 오프셋을 전진시키지 않게.
+            halted_parts.add(part)
             save_state(state)
             continue
 
         if sent_first is not None:
-            replied.append(key)
-            state["replied_results"] = replied[-500:]
             if isinstance(sent_first, dict) and sent_first.get("id"):
                 rm = {"channel_id": target_ch, "message_id": sent_first["id"],
                       "message_ids": sent_ids or [str(sent_first["id"])],
                       "created_at": int(time.time())}
                 if is_result_thread:
                     rm["thread_id"] = target_ch
+                if components:
+                    rm["button_components"] = components
                 # 버튼 custom_id 로 키를 잡는다 → 클릭 핸들러가 정확히 찾는다(#5/#6).
                 state.setdefault("result_msgs", {})[button_cid] = rm
                 save_state(state)
@@ -1319,6 +1348,30 @@ def _reply_result_sync(state: dict) -> None:
                     pcode, _ = api("PATCH", f"/channels/{target_ch}/messages/{sent_first['id']}",
                                    {"components": components})
                     print(f"result confirm button attached {tid} -> {pcode}", flush=True)
+                    if pcode not in (200, 201, 204):
+                        # #8(minor): 버튼 부착 실패(429/5xx) → pending 표시, 다음 폴에서 재부착.
+                        # 결과 메시지는 이미 올라갔으니 재게시하지 않고 버튼만 다시 붙인다.
+                        rm["button_pending"] = True
+                        save_state(state)
+                    else:
+                        rm.pop("button_pending", None)
+            if partial is not None:
+                # #7: 일부 조각만 전달됐다 → 결과를 '답장 완료'로 표시하지 않고 오프셋도 전진시키지
+                # 않는다. 미전송 조각을 durable 하게 저장해 다음 폴에서 이어 붙인다(전문 평문 재전송 금지).
+                partial.update({
+                    "part": part, "nxt": nxt, "key": key,
+                    "channel_id": target_ch, "button_cid": button_cid,
+                    "sent_ids": list(sent_ids),
+                    "created_at": int(time.time()),
+                })
+                state.setdefault("pending_result_deliveries", {})[button_cid] = partial
+                halted_parts.add(part)
+                save_state(state)
+                print(f"partial result pending {tid}: sent={sent_ids}, "
+                      f"unsent={len(partial.get('unsent') or [])} chunks — resume next poll", flush=True)
+                continue
+            replied.append(key)
+            state["replied_results"] = replied[-500:]
             # 질문 스레드에 결과를 답장했으면, 그제야 스레드 정리 시각을 잡는다(결과 답장 후 정리).
             # 단 **답한 질문에만**. 미답변 질문에 cleanup_due 를 잡으면 cleanup_threads 가
             # 답변 전엔 스킵하다가, 5분 뒤 도착한 후속 결과가 마감 경과로 버려지고 스레드는
@@ -1332,11 +1385,92 @@ def _reply_result_sync(state: dict) -> None:
         save_state(state)
 
 
+def _retry_pending_results(state: dict) -> None:
+    """이전 폴에서 일부 조각만 전달돼 미뤄 둔 결과(pending_result_deliveries)를 이어 붙인다(#7).
+
+    - 이미 스레드에 올라간 앞 조각은 그대로 두고, **미전송 조각만** 이어서 POST 한다.
+      (앞 조각이 스레드에 있으므로 평문으로 전문을 다시 보내지 않는다.)
+    - 모든 조각이 배달되면 그제야 replied_results 에 표시하고 오프셋을 전진시킨다.
+    - 도중 실패(429/5xx)하면 pending 을 유지하고 다음 폴로 미룬다.
+    """
+    pend = state.get("pending_result_deliveries") or {}
+    if not pend:
+        return
+    offs = state.setdefault("result_offsets", {})
+    replied = state.setdefault("replied_results", [])
+    for button_cid, rec in list(pend.items()):
+        part = str(rec.get("part"))
+        ch = rec.get("channel_id")
+        key = rec.get("key")
+        unsent = list(rec.get("unsent") or [])
+        if not ch or not unsent:
+            # 보낼 조각이 없으면(이상 상태) pending 만 정리하고 오프셋을 전진시킨다.
+            pend.pop(button_cid, None)
+            if part and rec.get("nxt") is not None:
+                offs[part] = rec["nxt"]
+            save_state(state)
+            continue
+        still_unsent: list[list[dict]] = []
+        failed = False
+        for idx, embeds in enumerate(unsent):
+            payload = {"embeds": embeds, "allowed_mentions": {"parse": []}}
+            mcode, mmsg, rl = _post_with_retry(f"/channels/{ch}/messages", payload)
+            print(f"retry result chunk {key} -> {mcode} (thread {ch})", flush=True)
+            if mcode not in (200, 201) or not isinstance(mmsg, dict) or not mmsg.get("id"):
+                failed = True
+                still_unsent = unsent[idx:]  # 이 조각부터 다시
+                break
+            rec.setdefault("sent_ids", []).append(str(mmsg["id"]))
+        if failed:
+            rec["unsent"] = still_unsent
+            pend[button_cid] = rec
+            save_state(state)
+            continue
+        # 모든 조각 배달 완료 → 추적 갱신, 답장 완료 표시, 오프셋 전진.
+        rm = (state.get("result_msgs") or {}).get(button_cid)
+        if rm is not None:
+            rm["message_ids"] = list(rec.get("sent_ids") or rm.get("message_ids") or [])
+        pend.pop(button_cid, None)
+        if key and key not in replied:
+            replied.append(key)
+            state["replied_results"] = replied[-500:]
+        if part and rec.get("nxt") is not None:
+            offs[part] = rec["nxt"]
+        save_state(state)
+        print(f"partial result completed {key}: all chunks delivered", flush=True)
+
+
+def _retry_pending_buttons(state: dict) -> None:
+    """버튼 부착 PATCH 가 실패해 pending 으로 남은 결과 메시지에 확인 버튼을 다시 붙인다(#8 minor).
+
+    결과 메시지는 이미 게시됐으므로 **재게시하지 않고** 버튼만 재부착한다. 성공하면 pending 을 푼다.
+    """
+    rms = state.get("result_msgs") or {}
+    changed = False
+    for button_cid, rm in list(rms.items()):
+        if not rm.get("button_pending"):
+            continue
+        comps = rm.get("button_components")
+        ch = rm.get("channel_id")
+        mid = rm.get("message_id")
+        if not comps or not ch or not mid:
+            rm.pop("button_pending", None)
+            changed = True
+            continue
+        pcode, _ = api("PATCH", f"/channels/{ch}/messages/{mid}", {"components": comps})
+        print(f"result confirm button reattach {button_cid} -> {pcode}", flush=True)
+        if pcode in (200, 201, 204):
+            rm.pop("button_pending", None)
+            changed = True
+        # 실패면 pending 유지 → 다음 폴 재시도
+    if changed:
+        save_state(state)
+
+
 
 MAX_QUESTIONS = 200
 # 결과 메시지 추적(result_msgs)은 '확인' 버튼을 눌러야만 pop 되므로 시간 기준으로도 정리한다.
 RESULT_MSG_TTL_SECS = 24 * 3600  # 24시간 지난 결과 메시지 추적은 정리(메시지 자체는 sweep 이 처리)
-
 
 def prune_questions(state: dict) -> None:
     """답이 끝나고 정리된 질문 기록은 최근 것만 남긴다(무한 증가 방지)."""
@@ -2116,14 +2250,23 @@ class Bridge:
         print(f"request from discord {mid} -> task {task_id}", flush=True)
         return True
 
-    def _recent_thread_messages(self, thread_id: str) -> list[dict]:
+    def _recent_thread_messages(self, thread_id: str) -> tuple[list[dict], bool]:
         """스레드의 최근 메시지를 복구 지점(watermark)까지 거꾸로 페이징해 모은다(#12).
 
         결과가 길면 여러 봇 메시지가 사용자 후속 글을 최신 10개 창 밖으로 밀어낸다.
         마지막으로 회수한 지점을 `result_sweep_watermark` 에 저장해 두고, 그 지점에
         닿을 때까지 `before` 로 거꾸로 읽어 빠짐없이 회수한다. 결과는 시간 오름차순
-        (오래된 → 최신)으로 돌려준다. 폭주 방지로 최대 50페이지(페이지당 100)까지만 본다.
-        워터마크가 없으면(스레드를 처음 봄) 최근 몇 페이지까지만 본다.
+        (오래된 → 최신)으로 **한 번만** 정렬해 돌려준다(#4: 호출부에서 다시 뒤집지 않는다).
+        폭주 방지로 최대 50페이지(페이지당 100)까지만 본다.
+
+        반환: (messages_oldest_first, complete).
+          complete=True  = 이전 워터마크(또는 스레드 시작)까지 빠짐없이 덮었다 → 워터마크 전진 가능.
+          complete=False = HTTP 오류·50페이지 상한으로 중간에 멈춤 → 워터마크를 전진시키면 갭이
+                           영구 유실된다. 호출자는 이 경우 워터마크를 보존하고 다음 폴에서 다시 덮는다(#6).
+
+        워터마크는 여기서 전진시키지 않는다 — 수집이 **성공한 뒤** 호출자(sweep_channel)가
+        전진시킨다(#3). 재발행 방지는 durable `seen_messages`(state 에 저장)로 하고, 첫 스캔
+        (워터마크 없음)에서도 이미 처리한 메시지는 이 durable 목록으로 걸러진다(#2).
         """
         watermarks = self.state.setdefault("result_sweep_watermark", {})
         wm = watermarks.get(thread_id)  # 이 id 보다 오래된 것은 이미 봤다.
@@ -2131,12 +2274,28 @@ class Bridge:
         before = None
         pages = 0
         reached = False
+        complete = False
+        # #2: 이 스레드를 처음 보는 경우(워터마크 없음) 안전한 복구 경계를 세운다.
+        # 업그레이드 직후 스레드 전체 히스토리를 거꾸로 훑으면, durable seen_messages(500 상한)에
+        # 없는 오래된 사용자 글이 **재발행**될 수 있다. 그래서 첫 스캔은 최신 메시지 1개만 확인해
+        # 그 id 를 기준선으로 삼고 히스토리는 ingest 하지 않는다(지금부터 앞으로만 회수).
+        # 반환 collected 는 비우고 complete=True 로 두어 호출자가 기준선을 저장하게 한다.
+        if not wm:
+            tc, first = api("GET", f"/channels/{thread_id}/messages?limit=1")
+            if tc == 200 and isinstance(first, list) and first:
+                baseline = {"id": first[0].get("id"), "_baseline": True}
+                return [baseline], True
+            # 첫 페이지를 못 읽으면 경계를 못 세운다 → 갭 보존(다음 폴 재시도).
+            return [], False
         while pages < 50:
             q = f"/channels/{thread_id}/messages?limit=100"
             if before:
                 q += f"&before={before}"
             tc, tmsgs = api("GET", q)
-            if tc != 200 or not isinstance(tmsgs, list) or not tmsgs:
+            if tc != 200 or not isinstance(tmsgs, list):
+                break  # #6: HTTP 오류 → 갭 남음, complete=False
+            if not tmsgs:
+                complete = True  # 메시지가 더 없음 = 덮을 것 없음
                 break
             pages += 1
             for m in tmsgs:
@@ -2146,15 +2305,15 @@ class Bridge:
                     break
                 collected.append(m)
             if reached:
+                complete = True  # 이전 워터마크에 닿음 → 이전 갭 다 덮음
                 break
             if len(tmsgs) < 100:
-                break  # 더 오래된 메시지 없음
+                complete = True  # 더 오래된 메시지 없음 → 끝까지 덮음
+                break
             before = tmsgs[-1].get("id")  # 이 페이지에서 가장 오래된 것의 before 로 계속
-        # 다음 회수를 위해 이번에 본 가장 최신 id 를 워터마크로 저장(첫 페이지 첫 항목).
-        if collected:
-            watermarks[thread_id] = collected[0].get("id")
-        collected.reverse()  # 오래된 것부터 처리하도록
-        return collected
+        # while 이 50페이지 상한으로 끝나면 complete 는 False 로 남는다(갭 있음).
+        collected.reverse()  # 오래된 것부터 처리하도록(여기서 딱 한 번)
+        return collected, complete
 
     def sweep_channel(self) -> None:
         """게이트웨이가 놓친 메시지를 REST 로 주워온다(백업 입구)."""
@@ -2201,11 +2360,23 @@ class Bridge:
         # 3) 결과/작업 스레드: 게이트웨이가 놓친 사용자 후속 글 회수(백업)
         #    결과가 여러 메시지로 길게 올라가면 사용자 후속 글이 최신 10개 창 밖으로
         #    밀려날 수 있다(#12). 저장된 복구 지점(watermark)까지 거꾸로 페이징해 회수한다.
+        #    - _recent_thread_messages 가 오래된→최신 순으로 한 번만 정렬해 돌려준다(#4).
+        #    - 워터마크는 **수집이 성공(complete)하고 그 안의 글이 모두 정상 ingest 된 뒤에만**
+        #      전진시킨다(#3·#6). 중간 실패·페이지 상한이면 워터마크를 보존해 다음 폴에서 다시 덮는다.
+        watermarks = self.state.setdefault("result_sweep_watermark", {})
         for th in list((self.state.get("result_threads") or {}).values()):
-            tmsgs = self._recent_thread_messages(th)
+            tmsgs, complete = self._recent_thread_messages(th)
             if not tmsgs:
+                # 수집된 게 없어도, 끝까지 덮었으면(빈 스레드 등) 워터마크는 손대지 않는다.
                 continue
-            for m in reversed(tmsgs):
+            # #2: 첫 스캔 기준선 — 히스토리는 ingest 하지 않고 최신 id 만 워터마크로 세운다.
+            if len(tmsgs) == 1 and tmsgs[0].get("_baseline"):
+                if complete and tmsgs[0].get("id"):
+                    watermarks[th] = tmsgs[0]["id"]
+                    print(f"sweep thread {th}: baseline watermark set to {tmsgs[0]['id']} (no history ingest)", flush=True)
+                continue
+            all_ok = True
+            for m in tmsgs:
                 a = m.get("author") or {}
                 if a.get("bot") or str(a.get("id")) != str(USER_ID):
                     continue
@@ -2215,7 +2386,19 @@ class Bridge:
                     continue
                 if mid in (self.state.get("seen_messages") or []):
                     continue
-                self._ingest_thread(th, mid, text)
+                # _ingest_thread 는 성공 시 True, 이미 본 메시지/빈 글이면 False 를 준다.
+                # False 는 '발행 못 함'이 아니라 '처리할 필요 없음'이므로 실패로 보지 않는다.
+                try:
+                    self._ingest_thread(th, mid, text)
+                except Exception:
+                    traceback.print_exc()
+                    all_ok = False
+            # 이전 복구 갭을 끝까지 덮었고(complete) 발행 경로에서 예외가 없었을 때만 전진.
+            # collected[0] 이 이번에 본 가장 최신 메시지(오름차순의 마지막).
+            if complete and all_ok:
+                watermarks[th] = tmsgs[-1].get("id")
+            else:
+                print(f"sweep thread {th}: incomplete scan (complete={complete}, ok={all_ok}) — watermark preserved", flush=True)
         save_state(self.state)  # 워터마크(result_sweep_watermark) 저장
 
     # --- main loop
@@ -2290,6 +2473,14 @@ class Bridge:
         while True:
             try:
                 await asyncio.to_thread(post_pending_sync, self.state)
+            except Exception:
+                traceback.print_exc()
+            try:
+                await asyncio.to_thread(_retry_pending_buttons, self.state)
+            except Exception:
+                traceback.print_exc()
+            try:
+                await asyncio.to_thread(_retry_pending_results, self.state)
             except Exception:
                 traceback.print_exc()
             try:

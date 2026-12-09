@@ -74,6 +74,9 @@ python3 tests/result_thread_name_test.py || fail=1
 echo "== result embed format (pure, no broker)"
 python3 tests/result_embed_format_test.py || fail=1
 
+echo "== result delivery robustness (pure, no broker)"
+python3 tests/result_delivery_robustness_test.py || fail=1
+
 echo "== dispatch_watch e2e (skipped if broker down)"
 # Use the same broker for the health gate and the e2e test (#19).
 export RPK_BROKERS="${RPK_BROKERS:-127.0.0.1:9092}"
