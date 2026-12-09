@@ -63,27 +63,43 @@ while IFS= read -r r; do
     continue
   fi
 
+  # 레인 판정은 순수 로직 모듈(triage_lane.py)이 맡는다 — 어간 하나로 잡던 오분류를 막고
+  # 답변·인용문을 external/decision 판정에서 뺀다. 판정 근거는 이 레코드의 필드뿐이다.
+  #
+  # lane_explicit: 이 레인이 사용자·크론이 직접 지정한 것인지. dispatcher 의
+  #   "external 인데 실행 동작이 없다" 안전장치가 추론된 external 만 되돌리도록
+  #   명시 레인 출처를 끝까지 보존한다(CodeRabbit #25-②).
+  lane_explicit=false
+  if [[ -n "$lane" && "$lane" != "null" ]]; then
+    lane_explicit=true
+  fi
   if [[ -z "$lane" || "$lane" == "null" ]]; then
-    shopt -s nocasematch
-    if [[ "$text" =~ (사야|구매|결제|예약|발송|보내|전화|주문|로그인|인증) ]]; then lane="external"
-    elif [[ "$text" =~ (만들|작성|문서|pdf|리포트|앱|코드|구현|정리) ]]; then lane="build"
-    elif [[ "$text" =~ (확인|점검|상태|삭제|세어|세기|목록|health) ]]; then lane="ops"
-    elif [[ "$text" =~ (골라|골라야|선택해|선택할|정해|정해야|어느|할까|결정해|결정할|결정이 필요) ]]; then lane="decision"
-    else lane="research"; fi
-    shopt -u nocasematch
+    lane="$(jq -cn --arg title "$title" --arg goal "$goal" \
+              --argjson dps "$dps" --argjson ctx "$ctx" \
+              '{title:$title, goal:$goal, decision_points:$dps, context:$ctx}' \
+            | python3 "$ROOT/scripts/triage_lane.py")"
+    # 판정이 비어 돌아오면(모듈 오류 등) 가장 안전한 기본값으로 둔다.
+    [[ -z "$lane" ]] && lane="research"
   fi
 
   # 사용자가 정할 지점이 있으면, 외부 실행이 아닌 한 decision 이 먼저다
+  # (triage_lane.py 가 이미 반영하지만, 명시 lane 이 들어온 레코드도 같은 규칙을 지킨다)
   if [[ "$(printf '%s' "$dps" | jq 'length')" -gt 0 && "$lane" != "external" ]]; then
     lane="decision"
   fi
 
+  # classified_text: 레인을 정한 바로 그 텍스트. dispatcher 의 안전장치가 task 의
+  # title·context.goal 로 다시 조립하면 브리지가 context.goal 만 남긴 경우
+  # ("원하는 것: 고객 안내" + 본문은 top-level goal) 판정 근거가 사라진다.
+  # 텍스트를 못 넘기면 안전장치는 "모름"으로 다루고 승인 질문을 없애지 않는다(CodeRabbit #25-①).
   jq -cn --arg task_id "$tid" --arg lane "$lane" --arg title "$title" \
+     --arg classified_text "$text" \
+     --argjson lane_explicit "$lane_explicit" \
      --argjson partition "$part" \
      --argjson offset "$off" \
      --argjson decision_points "$dps" \
      --argjson context "$ctx" \
-     '{task_id:$task_id, lane:$lane, title:$title, partition:$partition, offset:$offset, decision_points:$decision_points, context:$context, decided_at:(now|todate)}' \
+     '{task_id:$task_id, lane:$lane, title:$title, classified_text:$classified_text, lane_explicit:$lane_explicit, partition:$partition, offset:$offset, decision_points:$decision_points, context:$context, decided_at:(now|todate)}' \
     | rpk topic produce orchestration.triage -f '%v' >/dev/null
 
   # 처리 성공 → 이 레코드의 다음 오프셋으로 포인터 전진
