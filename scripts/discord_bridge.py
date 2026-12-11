@@ -1126,9 +1126,20 @@ def _ensure_thread_open(tid: str) -> None:
 
 
 def _result_thread_for(state: dict, tid: str, req_msg: dict) -> str | None:
-    """원 요청 메시지에 결과 스레드를 확보한다. 이미 있으면 그 id 를, 없으면 만든다.
+    """결과 스레드를 확보한다. 이미 있으면 그 id 를, 없으면 만든다.
 
     결과는 이 스레드에 넣는다(부모 채널엔 포인터만). 스레드는 지우지 않고 아카이브한다.
+
+    1순위: 원 요청 메시지에 딸린 스레드(POST /channels/{ch}/messages/{msg}/threads).
+    2순위(폴백): 원 요청 메시지가 이미 삭제돼 있으면(400 Unknown Message 10008) 그 메시지에
+      스레드를 만들 수 없다. 이때는 **부모 채널 본문 폴백 대신** 채널에 새 공개 스레드를
+      만든다(POST /channels/{ch}/threads, type 11). 스레드 이름은 같은 규칙
+      (_result_thread_name)을 쓰고, 요청 제목을 못 얻으면 task 제목 → `결과 {tid}` 로 내려간다.
+
+    중복 방지:
+      - 성공한 스레드는 곧바로 result_threads 에 캐시해 같은 task 에 두 번 만들지 않는다.
+      - 메시지 스레드가 '메시지 없음(10008)'으로 실패한 사실을 result_thread_msg_gone 에
+        남겨, 다음 폴에서 같은 실패 POST 를 다시 시도하지 않고 바로 채널 스레드로 간다.
     """
     rthreads = state.setdefault("result_threads", {})
     cached = rthreads.get(tid)
@@ -1137,29 +1148,58 @@ def _result_thread_for(state: dict, tid: str, req_msg: dict) -> str | None:
         if code == 200 and isinstance(ch, dict):
             return cached
         rthreads.pop(tid, None)
-    if not req_msg.get("message_id") or req_msg["message_id"] in ("0", 0):
+    msg_id = req_msg.get("message_id")
+    has_msg = bool(msg_id) and msg_id not in ("0", 0)
+    if not has_msg and not req_msg.get("channel_id"):
         return None
     req_title = (req_msg.get("title") or "").strip()
-    if not req_title:
+    if not req_title and has_msg:
         code, m = api("GET",
-                      f"/channels/{req_msg['channel_id']}/messages/{req_msg['message_id']}")
+                      f"/channels/{req_msg['channel_id']}/messages/{msg_id}")
         if code == 200 and isinstance(m, dict):
             content = (m.get("content") or "").strip()
             if content:
                 req_title = content.splitlines()[0]
     task_title = _task_title_from_queue(tid)
     name = _result_thread_name(tid, req_title, task_title)
-    code, th = api("POST",
-                   f"/channels/{req_msg['channel_id']}/messages/{req_msg['message_id']}/threads",
-                   {"name": name, "auto_archive_duration": THREAD_ARCHIVE_DURATION})
+    msg_gone = state.setdefault("result_thread_msg_gone", [])
+    if has_msg and tid not in msg_gone:
+        code, th = api(
+            "POST",
+            f"/channels/{req_msg['channel_id']}/messages/{msg_id}/threads",
+            {"name": name, "auto_archive_duration": THREAD_ARCHIVE_DURATION})
+        if code in (200, 201) and isinstance(th, dict) and th.get("id"):
+            rthreads[tid] = th["id"]
+            wm = state.setdefault("result_sweep_watermark", {})
+            wm.setdefault(th["id"], str(msg_id))
+            save_state(state)
+            print(f"result thread created {tid} -> {th['id']}", flush=True)
+            return th["id"]
+        # 10008(Unknown Message) = 원 메시지가 삭제됨 → 다시 시도하지 않고 채널 스레드로.
+        body = th if isinstance(th, dict) else {}
+        if code == 404 or body.get("code") == 10008:
+            msg_gone.append(tid)
+            state["result_thread_msg_gone"] = msg_gone[-500:]
+            print(f"result thread: original message gone for {tid} ({code} {body.get('code')})"
+                  f" — falling back to channel thread", flush=True)
+        else:
+            print(f"result thread create failed {code} {th}", flush=True)
+            return None
+    # 폴백: 원 메시지가 없으니 부모 채널에 공개 스레드를 새로 만든다(부모엔 포인터만).
+    parent_ch = req_msg.get("channel_id") or state.get("channel_id")
+    if not parent_ch:
+        return None
+    code, th = api("POST", f"/channels/{parent_ch}/threads",
+                   {"name": name, "type": 11,
+                    "auto_archive_duration": THREAD_ARCHIVE_DURATION})
     if code in (200, 201) and isinstance(th, dict) and th.get("id"):
         rthreads[tid] = th["id"]
-        wm = state.setdefault("result_sweep_watermark", {})
-        wm.setdefault(th["id"], str(req_msg["message_id"]))
+        # 메시지에 딸린 스레드가 아니므로 워터마크는 첫 스캔이 스스로 기준선을 잡게 둔다
+        # (_recent_thread_messages 의 wm 없음 경로 — 이미 올린 결과를 재수집하지 않는다).
         save_state(state)
-        print(f"result thread created {tid} -> {th['id']}", flush=True)
+        print(f"result thread created (channel fallback) {tid} -> {th['id']}", flush=True)
         return th["id"]
-    print(f"result thread create failed {code} {th}", flush=True)
+    print(f"result thread channel-fallback create failed {code} {th}", flush=True)
     return None
 
 
@@ -1768,11 +1808,44 @@ def prune_result_msgs(state: dict) -> None:
         rms.pop(rid, None)
 
 
-def mark_answered(rid: str, decision: str, note: str, state: dict) -> None:
+def normalize_decision(meta: dict, raw: str) -> tuple[str, bool, int | None]:
+    """자유텍스트 답을 질문의 options label 과 대조해 정규화한다(순수).
+
+    버튼 경로(resolve_index)는 이미 label 을 그대로 넘기지만, 자유서술(모달·스레드 답)은
+    raw 가 decision 으로 직행했다. 여기서 label 과 (공백·대소문자 무시하고) 일치하면 그
+    label 로 정규화하고 matched=True, 아니면 raw 를 유지하되 matched=False 로 표시한다.
+    반환: (decision, matched, matched_index)
+    """
+    text = (raw or "").strip()
+
+    def canon(s: str) -> str:
+        return re.sub(r"\s+", "", s or "").lower()
+
+    opts = meta.get("options") or []
+    for i, o in enumerate(opts):
+        label = (o.get("label") if isinstance(o, dict) else str(o)) or ""
+        label = label.strip()
+        if label and (text == label or canon(text) == canon(label)):
+            return label, True, i
+    # 'label: note' 형태(option_labels)로 붙여 쓴 경우도 label 로 되돌린다.
+    for i, lab in enumerate(option_labels(opts)):
+        if text and text == lab:
+            return lab, True, i
+    return text, False, None
+
+
+def mark_answered(rid: str, decision: str, note: str, state: dict) -> tuple[str, bool, int | None]:
     meta = state["questions"].get(rid)
     if not meta or meta.get("answered"):
-        return
+        return (decision, False, None)
+    # 자유서술 답도 options label 로 정규화한다(버튼 경로와 같은 결과). 불일치면 raw 유지 + matched:false.
+    decision, matched, matched_idx = normalize_decision(meta, decision)
     meta["decision"] = decision
+    meta["decision_matched"] = matched
+    if matched_idx is not None:
+        meta["decision_option_index"] = matched_idx
+    else:
+        meta.pop("decision_option_index", None)
     # 스레드 수명: 결과 답장을 받을 때까지 보관한다.
     # 답 직후 바로 cleanup_due 를 잡으면, 결과가 5분보다 늦게 도착할 때 스레드가 이미 지워져
     # 결과 답장이 유실된다. 그래서 답 시점엔 result_pending 만 세우고, cleanup_due 는
@@ -1790,6 +1863,9 @@ def mark_answered(rid: str, decision: str, note: str, state: dict) -> None:
     produce(ANS_TOPIC, {
         "task_id": meta.get("task_id"),
         "decision": decision,
+        # 자유서술 답이 options label 과 일치했는지(버튼 답은 항상 True). 소비 측이
+        # label 매칭에 기대지 않고 raw 도 볼 수 있게 note 와 함께 남긴다.
+        "matched": matched,
         "note": note[:200],
         "question_no": meta.get("num"),
         "message_id": meta.get("message_id"),
@@ -1804,6 +1880,7 @@ def mark_answered(rid: str, decision: str, note: str, state: dict) -> None:
     if tid:
         api("PATCH", f"/channels/{tid}", {"archived": True})
     print(f"answered {rid}: {decision} (결과 답장 대기, 최대 {THREAD_RESULT_HOLD_MAX_SECS}s 보관)", flush=True)
+    return (decision, matched, matched_idx)
 
 
 def _append_overdue(rec: dict) -> None:
@@ -2165,6 +2242,66 @@ def resolve_index(meta: dict, idx: int) -> str:
     return f"선택지 {idx + 1}"
 
 
+def ack_result_message(state: dict, cid: str, imsg: dict | None = None) -> None:
+    """결과 확인 버튼(`res:`) 처리를 수행한다(순수 로직, 인터랙션 ACK 는 호출부가).
+
+    승관님 2026-12-11: 버튼을 누르면 '처리 → 보여줌 → 정리' 순서여야 한다.
+    - 결과 스레드면: 스레드에 "반영했습니다" 확인 글을 **먼저** 남기고, 그 다음 **아카이브**
+      (DELETE 아님)한다. 스레드는 지우지 않아 언제든 다시 펼쳐 볼 수 있다.
+    - 스레드가 아닌 결과 메시지(옛 경로): 이어지는 조각을 먼저 지우고 마지막에 첫 메시지(버튼)를 지운다.
+    - 추적(result_msgs)이 evicted 됐으면 인터랙션에 실린 메시지 정보로 직접 지운다.
+    """
+    rm = (state.get("result_msgs") or {}).get(cid)
+    if rm:
+        if rm.get("thread_id"):
+            tid = rm["thread_id"]
+            api("POST", f"/channels/{tid}/messages",
+                {"content": "✅ 반영했습니다. 이 스레드는 접어 둘게요 "
+                            "(지우지 않아 언제든 다시 펼쳐 볼 수 있어요).",
+                 "allowed_mentions": {"parse": []}})
+            archive_thread(state, tid)
+            print(f"result ack archive thread {tid} done (kept, not deleted)", flush=True)
+            state.get("result_msgs", {}).pop(cid, None)
+        else:
+            # #8: 이어지는 조각을 먼저 지운다. 실패한 id 는 남겨 재시도 가능하게
+            # 하고, 모두 지워진 뒤에야 버튼이 실린 첫 메시지를 지운다. 404 는 이미
+            # 지워진 것으로 본다(재시도가 끝까지 갈 수 있게).
+            first_id = rm.get("message_id")
+            ids = rm.get("message_ids") or [first_id]
+            failed: list[str] = []
+            for mid in ids:
+                if mid == first_id:
+                    continue
+                code, _ = api("DELETE", f"/channels/{rm['channel_id']}/messages/{mid}")
+                print(f"result ack delete {mid} -> {code}", flush=True)
+                if code not in (200, 204, 404):
+                    failed.append(mid)
+            if failed:
+                rm["message_ids"] = ([first_id] if first_id else []) + failed
+                print(f"result ack: kept button, retry needed for {failed}", flush=True)
+            else:
+                first_ok = True
+                if first_id:
+                    code, _ = api("DELETE", f"/channels/{rm['channel_id']}/messages/{first_id}")
+                    print(f"result ack delete {first_id} -> {code}", flush=True)
+                    if code not in (200, 204, 404):
+                        first_ok = False
+                        rm["message_ids"] = [first_id]
+                        print(f"result ack: first message delete failed, retryable {first_id}", flush=True)
+                if first_ok:
+                    state.get("result_msgs", {}).pop(cid, None)
+        save_state(state)
+    else:
+        # 추적 항목이 evicted 됐어도 버튼은 동작해야 한다(#8).
+        imsg = imsg or {}
+        mch = imsg.get("channel_id") or (imsg.get("channel") or {}).get("id")
+        mid = imsg.get("id")
+        if mch and mid:
+            code, _ = api("DELETE", f"/channels/{mch}/messages/{mid}")
+            print(f"result ack delete (untracked) {mid} -> {code}", flush=True)
+        save_state(state)
+
+
 # ---------------------------------------------------------------- gateway
 
 class Bridge:
@@ -2187,59 +2324,11 @@ class Bridge:
         if itype == 3:  # MESSAGE_COMPONENT
             # 결과 확인 버튼: 누르면 그 결과 메시지를 지운다.
             if cid.startswith("res:"):
-                rm = self.state.get("result_msgs", {}).get(cid)
                 acode, _ = api_interaction(iid, token, {"type": 6})  # ACK
                 if acode not in (200, 204):
                     # ACK 실패 = 디스코드 UI 에 "상호작용 실패"가 뜬다. 원인 추적용 로그.
                     print(f"interaction ACK failed cid={cid} -> {acode}", flush=True)
-                if rm:
-                    # 결과 스레드면 **삭제하지 않고 아카이브**만 한다(승관님이 나중에 열어볼 수 있게).
-                    # 추적은 유지해 sweep 이 스레드를 지우지 않게 한다. 아니면 메시지만 삭제.
-                    if rm.get("thread_id"):
-                        archive_thread(self.state, rm["thread_id"])
-                        print(f"result ack archive thread {rm['thread_id']} done (kept, not deleted)", flush=True)
-                        self.state.get("result_msgs", {}).pop(cid, None)
-                    else:
-                        # #8: 이어지는 조각을 먼저 지운다. 실패한 id 는 남겨 재시도 가능하게
-                        # 하고, 모두 지워진 뒤에야 버튼이 실린 첫 메시지를 지운다. 404 는 이미
-                        # 지워진 것으로 본다(재시도가 끝까지 갈 수 있게).
-                        first_id = rm.get("message_id")
-                        ids = rm.get("message_ids") or [first_id]
-                        failed: list[str] = []
-                        for mid in ids:
-                            if mid == first_id:
-                                continue
-                            code, _ = api("DELETE", f"/channels/{rm['channel_id']}/messages/{mid}")
-                            print(f"result ack delete {mid} -> {code}", flush=True)
-                            if code not in (200, 204, 404):
-                                failed.append(mid)
-                        if failed:
-                            # 이어지는 조각 일부가 남았다 → 첫 메시지(버튼)는 남겨 재시도.
-                            rm["message_ids"] = ([first_id] if first_id else []) + failed
-                            print(f"result ack: kept button, retry needed for {failed}", flush=True)
-                        else:
-                            first_ok = True
-                            if first_id:
-                                code, _ = api("DELETE", f"/channels/{rm['channel_id']}/messages/{first_id}")
-                                print(f"result ack delete {first_id} -> {code}", flush=True)
-                                if code not in (200, 204, 404):
-                                    first_ok = False
-                                    rm["message_ids"] = [first_id]
-                                    print(f"result ack: first message delete failed, retryable {first_id}", flush=True)
-                            if first_ok:
-                                self.state.get("result_msgs", {}).pop(cid, None)
-                    save_state(self.state)
-                else:
-                    # 추적 항목이 evicted 됐어도 버튼은 동작해야 한다(#8).
-                    # 인터랙션에 실린 메시지 정보로 그 메시지를 직접 지운다.
-                    imsg = d.get("message") or {}
-                    mch = imsg.get("channel_id") or (imsg.get("channel") or {}).get("id")
-                    mid = imsg.get("id")
-                    if mch and mid:
-                        code, _ = api("DELETE", f"/channels/{mch}/messages/{mid}")
-                        print(f"result ack delete (untracked) {mid} -> {code}", flush=True)
-                    # 남은 추적(result_threads)에서도 같은 메시지를 가진 항목을 정리
-                    save_state(self.state)
+                ack_result_message(self.state, cid, d.get("message") or {})
                 return
             parts = cid.split(":")
             if len(parts) < 3 or parts[0] != "kr":
@@ -2322,10 +2411,11 @@ class Bridge:
         if not text:
             return False
         # 봇의 폼/안내 메시지·리액션 등은 여기 오지 않는다(호출부에서 author.bot 제외).
-        mark_answered(rid, text, text, self.state)
-        # 스레드에 짧은 확인
+        decision, matched, _idx = mark_answered(rid, text, text, self.state)
+        # 스레드에 짧은 확인 (정규화된 label 로, 원문과 다르면 원문도 함께)
+        shown = decision if matched or decision == text else f"{decision} (원문: {text[:120]})"
         api("POST", f"/channels/{ch}/messages", {
-            "content": f"전달했습니다 → **{text[:200]}** (질문 #{meta.get('num')} 답으로 기록, 결과가 오면 이 스레드에 답장한 뒤 정리합니다.)",
+            "content": f"전달했습니다 → **{shown[:200]}** (질문 #{meta.get('num')} 답으로 기록, 결과가 오면 이 스레드에 답장한 뒤 정리합니다.)",
             "allowed_mentions": {"parse": []},
         })
         print(f"thread free-text answer {rid}: {text[:60]}", flush=True)
