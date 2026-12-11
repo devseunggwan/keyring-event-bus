@@ -137,6 +137,29 @@ CREATE TABLE IF NOT EXISTS locks (
     acquired_at REAL,
     expires_at  REAL
 );
+
+-- 모든 소비자가 자기 오프셋을 여기서 읽고 쓴다(JSON 오프셋 파일 폐기 대상).
+CREATE TABLE IF NOT EXISTS consumer_offsets (
+    consumer   TEXT NOT NULL,
+    topic      TEXT NOT NULL,
+    partition  TEXT NOT NULL,
+    "offset"   INTEGER NOT NULL,
+    updated_at INTEGER,
+    PRIMARY KEY(consumer, topic, partition)
+);
+
+-- 디스코드 전달을 트랜잭션 안에서 outbox 에 적고 별도 워커가 꺼내 보내는 표준 패턴.
+-- DB 커밋과 외부 전송 사이의 유실을 없앤다.
+CREATE TABLE IF NOT EXISTS outbox (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind         TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at   INTEGER,
+    sent_at      INTEGER,
+    attempts     INTEGER DEFAULT 0,
+    last_error   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_unsent ON outbox(sent_at);
 """
 
 
@@ -146,12 +169,22 @@ def init_db(conn: sqlite3.Connection | None = None, path: str | None = None) -> 
     if own:
         conn = connect(path)
     conn.executescript(SCHEMA)
+    _ensure_columns(conn)
     row = conn.execute("SELECT version FROM schema_version").fetchone()
     if row is None:
         conn.execute("INSERT INTO schema_version(version) VALUES (?)", (SCHEMA_VERSION,))
     elif row["version"] != SCHEMA_VERSION:
         _migrate(conn, int(row["version"]))
     return conn
+
+
+def _ensure_columns(conn: sqlite3.Connection) -> None:
+    """results 테이블에 전달 재시도용 컬럼이 없으면 더한다(기존 DB 마이그레이션)."""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(results)").fetchall()}
+    for col, decl in (("delivered_at", "INTEGER"), ("deliver_attempts", "INTEGER DEFAULT 0"),
+                      ("last_error", "TEXT")):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE results ADD COLUMN {col} {decl}")
 
 
 def _migrate(conn: sqlite3.Connection, from_version: int) -> None:
@@ -360,9 +393,76 @@ def result_exists(conn: sqlite3.Connection, partition: str, offset: int) -> bool
 def mark_result_delivered(conn: sqlite3.Connection, partition: str, offset: int,
                           channel: str | None, message_id: str | None) -> None:
     with write_tx(conn):
-        conn.execute('UPDATE results SET delivered_channel=?, delivered_message_id=? '
-                     'WHERE partition=? AND "offset"=?',
-                     (channel, message_id, str(partition), int(offset)))
+        conn.execute('UPDATE results SET delivered_channel=?, delivered_message_id=?, '
+                     'delivered_at=? WHERE partition=? AND "offset"=?',
+                     (channel, message_id, int(time.time()), str(partition), int(offset)))
+
+
+def record_result_attempt(conn: sqlite3.Connection, partition: str, offset: int,
+                          error: str | None = None) -> None:
+    """전달 시도 1회를 기록한다(성공 여부와 무관). last_error 가 있으면 갱신."""
+    with write_tx(conn):
+        conn.execute('UPDATE results SET deliver_attempts=COALESCE(deliver_attempts,0)+1, '
+                     'last_error=? WHERE partition=? AND "offset"=?',
+                     (error, str(partition), int(offset)))
+
+
+def undelivered_results(conn: sqlite3.Connection) -> list[dict]:
+    """delivered_at 이 없는(=아직 전달 못 한) results 행. 토픽 만료 뒤 재생 소스."""
+    rows = conn.execute('SELECT * FROM results WHERE delivered_at IS NULL '
+                        'ORDER BY partition, "offset"').fetchall()
+    return [dict(r) for r in rows]
+
+
+# ---------------------------------------------------------------- consumer_offsets
+def get_consumer_offset(conn: sqlite3.Connection, consumer: str, topic: str,
+                        partition: str) -> int | None:
+    row = conn.execute('SELECT "offset" FROM consumer_offsets '
+                       'WHERE consumer=? AND topic=? AND partition=?',
+                       (consumer, topic, str(partition))).fetchone()
+    return int(row["offset"]) if row else None
+
+
+def load_consumer_offsets(conn: sqlite3.Connection, consumer: str, topic: str) -> dict[str, int]:
+    rows = conn.execute('SELECT partition, "offset" FROM consumer_offsets '
+                        'WHERE consumer=? AND topic=?', (consumer, topic)).fetchall()
+    return {r["partition"]: int(r["offset"]) for r in rows}
+
+
+def set_consumer_offset(conn: sqlite3.Connection, consumer: str, topic: str,
+                        partition: str, offset: int) -> None:
+    with write_tx(conn):
+        conn.execute('INSERT INTO consumer_offsets(consumer, topic, partition, "offset", updated_at) '
+                     'VALUES (?,?,?,?,?) ON CONFLICT(consumer, topic, partition) DO UPDATE SET '
+                     '"offset"=excluded."offset", updated_at=excluded.updated_at',
+                     (consumer, topic, str(partition), int(offset), int(time.time())))
+
+
+# ---------------------------------------------------------------- outbox
+def outbox_add(conn: sqlite3.Connection, kind: str, payload: dict) -> int:
+    with write_tx(conn):
+        cur = conn.execute("INSERT INTO outbox(kind, payload_json, created_at, attempts) "
+                           "VALUES (?,?,?,0)",
+                           (kind, json.dumps(payload, ensure_ascii=False), int(time.time())))
+        return int(cur.lastrowid)
+
+
+def outbox_pending(conn: sqlite3.Connection, limit: int = 50) -> list[dict]:
+    rows = conn.execute("SELECT * FROM outbox WHERE sent_at IS NULL ORDER BY id LIMIT ?",
+                        (limit,)).fetchall()
+    return [dict(r) for r in rows]
+
+
+def outbox_mark_sent(conn: sqlite3.Connection, oid: int) -> None:
+    with write_tx(conn):
+        conn.execute("UPDATE outbox SET sent_at=?, attempts=COALESCE(attempts,0)+1 WHERE id=?",
+                     (int(time.time()), oid))
+
+
+def outbox_mark_error(conn: sqlite3.Connection, oid: int, error: str | None) -> None:
+    with write_tx(conn):
+        conn.execute("UPDATE outbox SET attempts=COALESCE(attempts,0)+1, last_error=? WHERE id=?",
+                     (error, oid))
 
 
 # ---------------------------------------------------------------- bridge_state

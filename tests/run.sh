@@ -48,6 +48,9 @@ bash tests/record_dispatch_status_test.sh || fail=1
 echo "== state_db (WAL·DB lock·멱등·마이그레이션, no broker)"
 python3 tests/state_db_test.py || fail=1
 
+echo "== result ledger (착지 순서·재시도·멱등·오프셋, no broker)"
+python3 tests/result_ledger_test.py || fail=1
+
 echo "== path resolution"
 KEYRING_BUS_ROOT="$ROOT" python3 - <<'PY' || fail=1
 import importlib.util, os

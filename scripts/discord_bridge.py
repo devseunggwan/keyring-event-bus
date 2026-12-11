@@ -196,6 +196,105 @@ def load_state() -> dict:
 
 
 STATE_LOCK = threading.RLock()
+# 결과 착지 원장(DB). main 에서 _init_result_ledger() 로 켠다. None 이면 기존 동작(테스트).
+# 승관님 2026-12-12: "④ 착지 — DB INSERT 성공해야만 오프셋 전진". 전달 실패해도 DB 에 남겨
+# 재시도·재생할 수 있게 한다(토픽 24h 만료와 무관).
+RESULT_LEDGER = None
+RESULT_LEDGER_CONSUMER = "bridge"
+RESULT_TOPIC = "orchestration.results"
+
+
+def _init_result_ledger():
+    """main 전용: DB 를 열어 results 착지 원장으로 쓰고, 소비자 오프셋도 DB 로 이관한다."""
+    global RESULT_LEDGER
+    import state_db
+    try:
+        RESULT_LEDGER = state_db.init_db(path=DB_PATH)
+    except Exception:
+        RESULT_LEDGER = None
+        traceback.print_exc()
+
+
+def _adopt_consumer_offsets(state: dict) -> None:
+    """소비자 오프셋을 DB(consumer_offsets)와 JSON(state.result_offsets) 중 **큰 값**으로
+    맞춘다. 최초 전환 시 두 곳이 어긋나 있어도 이미 처리한 결과를 다시 보내지 않게 한다.
+
+    앞으로 save_state 는 DB consumer_offsets 에도 쓴다(아래 _mirror_offsets).
+    """
+    if RESULT_LEDGER is None:
+        return
+    import state_db
+    try:
+        db_offs = state_db.load_consumer_offsets(RESULT_LEDGER, RESULT_LEDGER_CONSUMER, RESULT_TOPIC)
+    except Exception:
+        traceback.print_exc()
+        return
+    offs = state.setdefault("result_offsets", {})
+    merged = dict(db_offs)
+    for part, val in offs.items():
+        try:
+            merged[part] = max(int(merged.get(part, 0)), int(val))
+        except (TypeError, ValueError):
+            merged[part] = int(merged.get(part, 0))
+    # JSON 과 DB 를 큰 값으로 통일
+    for part, val in merged.items():
+        offs[part] = val
+        try:
+            state_db.set_consumer_offset(RESULT_LEDGER, RESULT_LEDGER_CONSUMER, RESULT_TOPIC, part, val)
+        except Exception:
+            traceback.print_exc()
+
+
+def _mirror_offsets(state: dict) -> None:
+    """save_state 직후: 결과 소비자 오프셋을 DB consumer_offsets 에도 반영한다."""
+    if RESULT_LEDGER is None:
+        return
+    import state_db
+    for part, val in (state.get("result_offsets") or {}).items():
+        try:
+            state_db.set_consumer_offset(RESULT_LEDGER, RESULT_LEDGER_CONSUMER, RESULT_TOPIC,
+                                         part, int(val))
+        except Exception:
+            traceback.print_exc()
+
+
+def _ledger_land(part: str, offset: int, tid: str, status: str | None, summary: str | None) -> bool:
+    """results 원장에 (partition,offset) 로 1줄 INSERT. 성공(신규 or 이미있음)=True.
+
+    False 는 DB 오류다 — 이 경우 오프셋을 전진시키지 않고 다음 폴에서 재시도한다.
+    (partition,offset) PK 라 재시도 시 중복 행이 생기지 않는다(멱등 착지점).
+    """
+    if RESULT_LEDGER is None:
+        return True  # 원장 비활성(테스트): 기존 동작 유지
+    import state_db
+    try:
+        state_db.add_result(RESULT_LEDGER, tid, str(part), int(offset),
+                            status=status, summary=summary,
+                            received_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"ledger INSERT failed {tid} p{part}o{offset}: {e!r}", flush=True)
+        return False
+
+
+def _ledger_mark_delivered(part: str, offset: int, channel: str | None, message_id: str | None) -> None:
+    if RESULT_LEDGER is None:
+        return
+    import state_db
+    try:
+        state_db.mark_result_delivered(RESULT_LEDGER, str(part), int(offset), channel, message_id)
+    except Exception:
+        traceback.print_exc()
+
+
+def _ledger_attempt(part: str, offset: int, error: str | None = None) -> None:
+    if RESULT_LEDGER is None:
+        return
+    import state_db
+    try:
+        state_db.record_result_attempt(RESULT_LEDGER, str(part), int(offset), error)
+    except Exception:
+        pass
 LOG_PATH = os.path.join(ROOT, "logs", "discord_bridge.log")
 LOG_MAX_BYTES = 5 * 1024 * 1024
 
@@ -225,6 +324,7 @@ def save_state(s: dict) -> None:
             state_db.save_bridge_state(conn, s)
         finally:
             conn.close()
+    _mirror_offsets(s)
 
 
 # ---------------------------------------------------------------- kafka
@@ -1448,6 +1548,14 @@ def _reply_result_sync(state: dict) -> None:
         res = rec.get("parsed") or {}
         tid = res.get("task_id") or ""
         key = f"{part}:{rec.get('offset')}"
+        # ④ 착지: DB(results) INSERT 가 성공해야만 이 레코드를 처리/오프셋 전진한다.
+        #    전달이 실패해도 DB 에 남아 다음 폴·재생으로 재시도할 수 있다(토픽 24h 만료 무관).
+        _sum0 = res.get("summary")
+        if not _ledger_land(part, rec.get("offset", 0), tid, res.get("status"),
+                            _sum0 if isinstance(_sum0, str) else None):
+            halted_parts.add(part)  # DB 오류 → 이 파티션 멈춤(오프셋 미전진), 다음 폴 재시도
+            save_state(state)
+            continue
         now = int(time.time())
         matched_key, is_suffix, from_questions = _resolve_request(state, tid, now)
         is_request_like = tid.startswith("req-") or tid.startswith("test-") or tid.startswith("e2e-")
@@ -1712,6 +1820,8 @@ def _reply_result_sync(state: dict) -> None:
 
         if sent_first is not None:
             if isinstance(sent_first, dict) and sent_first.get("id"):
+                # 원장에 전달 완료를 표시한다(재생 시 delivered_at IS NULL 만 다시 보냄).
+                _ledger_mark_delivered(part, rec.get("offset", 0), target_ch, str(sent_first["id"]))
                 rm = {"channel_id": target_ch, "message_id": sent_first["id"],
                       "message_ids": sent_ids or [str(sent_first["id"])],
                       "created_at": int(time.time())}
@@ -2518,6 +2628,7 @@ class Bridge:
         self.seq: int | None = None
         self.session_id: str | None = None
         self.bot_id: str | None = None
+        _adopt_consumer_offsets(self.state)
 
     # --- interaction handling
     async def on_interaction(self, d: dict) -> None:
@@ -3300,6 +3411,67 @@ def _prune_state(state: dict) -> None:
         print(f"prune: questions {before_q}->{after_q}, result_msgs {before_r}->{after_r}", flush=True)
 
 
+def _replay_undelivered(state: dict) -> None:
+    """기동 시: DB(results)에 착지했지만 delivered_at 이 NULL 인 결과를 다시 전달한다.
+
+    토픽이 24h 만료돼 `rpk` 로 다시 긁을 수 없어도, DB 원장에 남은 미전달 결과를
+    복구한다(승관님 2026-12-12 "재생도 DB 로"). 이미 토픽에서 재소비될 결과는 오프셋이
+    전진 안 돼 다음 폴에서 정상 처리되므로 중복되지 않는다 — 이 함수는 **오프셋이 이미
+    지나버린**(토픽 만료 등) 미전달 행만 다시 밀어 넣는다.
+    """
+    if RESULT_LEDGER is None:
+        return
+    import state_db
+    try:
+        rows = state_db.undelivered_results(RESULT_LEDGER)
+    except Exception:
+        traceback.print_exc()
+        return
+    offs = state.get("result_offsets") or {}
+    for r in rows:
+        part = str(r.get("partition"))
+        off = int(r.get("offset", 0))
+        # 오프셋이 아직 이 지점 전이면 다음 consume 이 자연히 다시 준다 — 건너뛴다.
+        try:
+            if int(offs.get(part, 0)) <= off:
+                continue
+        except (TypeError, ValueError):
+            continue
+        payload = {"task_id": r.get("task_id"), "status": r.get("status"),
+                   "summary": r.get("summary")}
+        try:
+            _deliver_one_result(state, part, off, payload)
+        except Exception:
+            traceback.print_exc()
+
+
+def _deliver_one_result(state: dict, part: str, offset: int, res: dict) -> None:
+    """단일 결과를 전달 경로로 흘려보낸다(재생용). _reply_result_sync 의 레코드 루프 1회분과
+    같은 일을 하되, consume 없이 한 레코드만 처리한다.
+
+    간단·안전을 위해 consume_new 를 잠시 이 레코드 하나만 내도록 패치해 재사용한다.
+    """
+    _orig = consume_new
+
+    def _one(topic, offsets):
+        return [{"partition": part, "offset": offset, "parsed": res}]
+    globals()["consume_new"] = _one
+    try:
+        # 오프셋을 이 레코드 '직전'으로 맞춰 두어야 _reply_result_sync 가 이 레코드를 처리한다.
+        offs = state.setdefault("result_offsets", {})
+        saved = offs.get(part)
+        offs[part] = offset
+        _reply_result_sync(state)
+        # 처리 후 오프셋은 _reply_result_sync 가 전진시킨다(전달 성공 시).
+    finally:
+        globals()["consume_new"] = _orig
+        if saved is not None:
+            # 원래 오프셋보다 뒤로 가지 않게 보정(전달 실패 시엔 원래대로).
+            cur = state.get("result_offsets", {}).get(part)
+            if cur is None or int(cur) < int(saved):
+                state["result_offsets"][part] = saved
+
+
 async def main() -> None:
     if not TOKEN or not GUILD:
         print("DISCORD_BOT_TOKEN / DISCORD_GUILD_ID missing", file=sys.stderr)
@@ -3308,10 +3480,15 @@ async def main() -> None:
         print("DISCORD_ASK_USER_ID is required: set it to the Discord user id "
               "whose messages are treated as requests.", file=sys.stderr)
         sys.exit(2)
+    _init_result_ledger()  # 결과 착지 원장(results)·소비자 오프셋을 DB 로 켠다
     code, me = api("GET", "/users/@me")
     print(f"logged in: {code} {(me or {}).get('username')}", flush=True)
     b = Bridge()
     asyncio.create_task(_log_rotation())
+    try:
+        await asyncio.to_thread(_replay_undelivered, b.state)
+    except Exception:
+        traceback.print_exc()
     await asyncio.gather(b.run(), b.poll_requests())
 
 
