@@ -55,6 +55,20 @@ well:
 
 Done when: every option has a label and an impact.
 
+**`options` is mandatory.** An options-less question still gets an answer: the bridge
+publishes whatever the user types as free text in `decision`, and Step 3's recovery
+command reads that value, so a free-text reply is received fine. What it does not give
+you is a **choice you can match**: the answer is raw text, not one of the option labels,
+so anything downstream that keys on a label cannot consume it (confirmed 2026-12-11 —
+a free-text answer sat in `decision` while `answer` stayed empty). Provide options so
+the reply normalizes to a label; when a question is exploratory, still give options and
+allow free input as the last resort.
+
+**Decisions that surface while a task finishes go through the result, not a chat line.**
+Put them in the result's `decisions[]` array (one element per decision, same schema as
+above); the bridge posts each as its own thread. Never fold a decision into the result
+`summary`.
+
 ### Step 2: Publish
 
 ```bash
