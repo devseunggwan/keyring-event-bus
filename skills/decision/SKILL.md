@@ -55,6 +55,16 @@ well:
 
 Done when: every option has a label and an impact.
 
+**`options` is mandatory.** Without options the user's reply arrives as free text in
+`decision` and cannot be consumed as a decision (confirmed 2026-12-11). When a question
+is exploratory, still provide options and allow free input as the last resort — do not
+ship an options-less question.
+
+**Decisions that surface while a task finishes go through the result, not a chat line.**
+Put them in the result's `decisions[]` array (one element per decision, same schema as
+above); the bridge posts each as its own thread. Never fold a decision into the result
+`summary`.
+
 ### Step 2: Publish
 
 ```bash

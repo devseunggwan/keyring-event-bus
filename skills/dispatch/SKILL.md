@@ -120,10 +120,23 @@ The renderer emits, in order:
   (`scripts/router.sh publish-result '{"task_id":"<id>","status":"done","summary":"<one line>","chat_id":"<chat_id>","decisions":[]}'`),
   and the rule that a user decision goes into the result's `decisions[]` array
   (one element per decision; the bridge posts each as its own Discord thread) —
-  never inside `summary`, never as a chat question. Every decision element must
-  carry `options`; an options-less question's answer arrives as free text and
-  cannot be consumed as a decision. (Legacy `scripts/router.sh ask '<json>'`
+  never inside `summary`, never as a chat question. (Legacy `scripts/router.sh ask '<json>'`
   still works but new decisions use `decisions[]`.)
+
+**Decisions never go inside `summary`.** The summary states what was done. Anything
+the user has to decide goes into the `decisions[]` array, one element per decision;
+the bridge posts each element as its own Discord thread. Element schema:
+
+```json
+{"title":"<decision>","why":"<why the user must decide>","facts":["<checked fact>"],
+ "options":[{"label":"<option>","impact":"<effect>"}],
+ "recommended":"<label>","recommended_reason":"<why>","if_no_decision":"<default if undecided>"}
+```
+
+Every decision question **must** carry `options`. Without options the answer arrives as
+free text in `decision` and cannot be consumed as a decision (confirmed 2026-12-11).
+Even when free-form wording is wanted, provide options and allow free input as the last
+resort.
 
 The persona is a **closed vocabulary**: only ids in `conf/personas.json` are
 honoured. An unknown id prints a warning to stderr and the brief renders
