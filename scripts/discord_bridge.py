@@ -1075,50 +1075,6 @@ def _result_plaintext_fallback(tid: str, status: str, summary: str,
     return f"{header}\n{(summary or '')[:1700]}\n\n확인하셨으면 아래 **확인** 버튼을 눌러 이 결과 메시지를 정리하세요.".strip()
 
 
-def _result_thread_for(state: dict, tid: str, req_msg: dict) -> str | None:
-    """원 요청 메시지에 결과 스레드를 확보한다. 이미 있으면 그 id 를, 없으면 만든다."""
-    rthreads = state.setdefault("result_threads", {})
-    cached = rthreads.get(tid)
-    if cached:
-        # 살아있는지 확인
-        code, ch = api("GET", f"/channels/{cached}")
-        if code == 200 and isinstance(ch, dict):
-            return cached
-        rthreads.pop(tid, None)
-    if not req_msg.get("message_id") or req_msg["message_id"] in ("0", 0):
-        return None
-    # 스레드 이름 = 요청 주제(task_id 가 아니라). 후보를 앞에서부터 시도해 되면 멈춘다.
-    # ① 요청 메타의 title(원문 첫 줄 — _ingest 가 등록) ② 디스코드 원 메시지 본문
-    # ③ dispatch.queue.jsonl 의 task title ④ `결과 {tid}` 폴백.
-    req_title = (req_msg.get("title") or "").strip()
-    if not req_title:
-        code, m = api("GET",
-                      f"/channels/{req_msg['channel_id']}/messages/{req_msg['message_id']}")
-        if code == 200 and isinstance(m, dict):
-            content = (m.get("content") or "").strip()
-            if content:
-                req_title = content.splitlines()[0]
-    task_title = _task_title_from_queue(tid)
-    name = _result_thread_name(tid, req_title, task_title)
-    code, th = api("POST",
-                   f"/channels/{req_msg['channel_id']}/messages/{req_msg['message_id']}/threads",
-                   {"name": name, "auto_archive_duration": 10080})
-    if code in (200, 201) and isinstance(th, dict) and th.get("id"):
-        rthreads[tid] = th["id"]
-        # 2차리뷰 Major2: 새 스레드는 **생성 시점(시작 메시지)** 을 복구 경계로 삼는다. 메시지로
-        # 만든 스레드의 시작 메시지 id 는 req_msg["message_id"] 이고, 그것을 워터마크로 두면 첫
-        # sweep 이 시작 메시지에서 멈춰 그 뒤에 도착한 사용자 후속 글을 빠짐없이 ingest 한다
-        # (후속 글이 '최신 기준선'으로 흡수돼 스킵되는 일 방지). 시작 메시지(사용자 원 요청)는
-        # 후속으로 재발행하지 않는다. 레거시 스레드(워터마크 없음)는 첫 스캔 기준선 로직을 쓴다.
-        wm = state.setdefault("result_sweep_watermark", {})
-        wm.setdefault(th["id"], str(req_msg["message_id"]))
-        save_state(state)
-        print(f"result thread created {tid} -> {th['id']}", flush=True)
-        return th["id"]
-    print(f"result thread create failed {code} {th}", flush=True)
-    return None
-
-
 def _question_live(meta: dict, now=None) -> bool:
     """질문 스레드가 지금 결과를 받을 수 있는지.
 
@@ -1275,9 +1231,14 @@ def _reply_result_sync(state: dict) -> None:
             {"type": 2, "style": 3, "label": "확인", "custom_id": button_cid},
         ]}]
 
-        # 대상 스레드 결정.
-        # (1) 살아있는 질문 스레드 → 그 스레드에 답장(결정 질문 결과의 정상 경로).
-        # (2) 일반 요청 → 원 요청 메시지에 결과 스레드 생성/재사용.
+        # 대상 채널 결정.
+        # (1) 살아있는 질문이 있으면 → 부모 채널(아래 주석).
+        # (2) 일반 요청 → **부모 채널**(요청이 올라온 채널)에 직접 게시.
+        #   결과를 원 요청 메시지에 딸린 스레드로 보내면, 그 스레드는 채널 본문에 보이지
+        #   않고 확인 버튼을 누르거나 정리 규칙에 걸리면 통째로 사라져 사용자가 결과를
+        #   못 본다(2026-12-11 실측: 승관님 "결과는 발행되었는데 나한테 디스코드로 보고는
+        #   안되었네"). 그래서 일반 요청 결과도 요청이 올라온 채널에 직접 올리고, 원 요청
+        #   메시지에 대한 답장(message_reference)으로 붙여 맥락을 유지한다.
         target_ch = None
         is_result_thread = False
         thread_q_meta = None  # 결과를 답장하는 대상이 '질문 스레드'일 때 그 메타
@@ -1309,8 +1270,10 @@ def _reply_result_sync(state: dict) -> None:
             save_state(state)
             continue
         if not target_ch and not from_questions:
-            target_ch = _result_thread_for(state, matched_key, meta)
-            is_result_thread = bool(target_ch)
+            # 일반 요청 결과는 요청이 올라온 채널(보통 q-keyring 부모 채널)로 직접 보낸다.
+            # 결과 스레드를 만들지 않는다 — 스레드는 채널 본문에 보이지 않고 소멸한다.
+            target_ch = meta.get("channel_id") or state.get("channel_id")
+            is_result_thread = False
         if not target_ch:
             if thread_q_meta is not None:
                 # 질문 결과는 절대 질문 스레드로 되돌리지 않는다(5분 뒤 스레드째 삭제 →
@@ -1322,8 +1285,8 @@ def _reply_result_sync(state: dict) -> None:
                 offs[part] = nxt
                 save_state(state)
                 continue
-            # 일반 요청: 스레드 생성 불가(원 메시지 없음 등) → 원 요청 메시지 답장으로 폴백
-            target_ch = meta.get("channel_id")
+            # 일반 요청: 요청 채널도 못 찾았다 → 부모 채널로 폴백
+            target_ch = state.get("channel_id") or meta.get("channel_id")
             if not target_ch:
                 print(f"skip result reply {tid}: no target channel for {matched_key}", flush=True)
                 replied.append(key)

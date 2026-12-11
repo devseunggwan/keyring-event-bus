@@ -164,14 +164,23 @@ stateE = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_m
 posts, stateE = stub_run(stateE, [{"task_id": "req-y", "status": "done", "summary": "s"}], NOW)
 check("E no reply when question cleaned", 0, len(posts))
 
-# ---- G. 일반 요청 결과는 requests 경로(회귀): 원 메시지 스레드 생성 ----
+# ---- G. 일반 요청 결과는 요청 채널(부모)에 직접 게시 — 결과 스레드를 만들지 않는다 ----
+# 결과를 원 요청 메시지에 딸린 스레드로 보내면 그 스레드가 채널 본문에 보이지 않고 소멸해
+# 사용자가 결과를 못 본다(2026-12-11 실측). 그래서 일반 요청 결과도 요청이 올라온 채널에
+# 직접 올리고, 원 요청 메시지에 대한 답장(message_reference)으로 맥락을 붙인다.
 stateG = {"requests": {"req-A": {"channel_id": "chan", "message_id": "msgA", "title": "A"}},
           "result_offsets": {}, "replied_results": [], "result_msgs": {}, "result_threads": {},
           "questions": {}}
 posts, stateG = stub_run(stateG, [{"task_id": "req-A", "status": "done", "summary": "ok"}], NOW)
-# 결과 스레드 생성 요청 + 답장 POST 두 번 → 마지막 답장 대상은 생성된 스레드
+# 스레드 생성 POST 가 없어야 한다.
 created = [p for p in posts if "/threads" in p["path"]]
-check("G result thread created for request", 1, len(created))
+check("G no result thread created for request", 0, len(created))
+# 결과 메시지는 요청 채널(chan)로 직접 올라간다.
+reply_chans = [p["path"].split("/channels/")[1].split("/messages")[0]
+               for p in posts if p["path"].endswith("/messages")]
+check("G result posted to request channel", "chan", reply_chans[0] if reply_chans else None)
+# result_threads 추적에 이 요청이 남지 않는다(스레드를 만들지 않으므로).
+check("G no result_threads entry", {}, stateG.get("result_threads") or {})
 
 # ---- F. cleanup_threads: result_pending(hold_until 안)이면 안 지움 ----
 _orig_del = db.delete_thread_and_anchor
