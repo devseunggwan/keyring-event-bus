@@ -57,6 +57,7 @@ PROXY = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or None
 KST = timezone(timedelta(hours=9))
 DELETE_AFTER_SECS = 90
 THREAD_CLEANUP_SECS = 300   # 답 반영(또는 결과 답장) 후 스레드 정리까지 유예 (5분)
+THREAD_ARCHIVE_DURATION = 10080  # 스레드 아카이브 유지(7일) — 삭제 대신 접기만
 THREAD_RESULT_HOLD_MAX_SECS = 1800   # 답한 뒤 결과 답장을 기다리는 최대 보관(30분). 넘으면 그냥 정리.
 CHANNEL_SWEEP_INTERVAL = 1800   # q-keyring 채널 주기 청소 간격 (30분)
 CHANNEL_KEEP_SECS = 86400       # 봇 메시지 보존 기간 (24시간)
@@ -1105,6 +1106,105 @@ def _result_plaintext_fallback(tid: str, status: str, summary: str,
     return f"{header}\n{(summary or '')[:1700]}\n\n확인하셨으면 아래 **확인** 버튼을 눌러 이 결과 메시지를 정리하세요.".strip()
 
 
+def archive_thread(state: dict, tid: str) -> bool:
+    """스레드를 **삭제하지 않고 아카이브(접기)만** 한다. 승관님이 나중에 열어볼 수 있어야 한다.
+
+    승관님 2026-12-11 지시: "응답은 스레드로 확인할 수 있게". 문제는 스레드가 5분 뒤
+    DELETE 되던 것이었지 스레드 자체가 아니었다. 결과·결정 스레드는 지우지 않고 접기만 한다.
+    """
+    code, _ = api("PATCH", f"/channels/{tid}",
+                  {"archived": True, "auto_archive_duration": THREAD_ARCHIVE_DURATION})
+    print(f"archive thread {tid} -> {code}", flush=True)
+    return code in (200, 204)
+
+
+def _ensure_thread_open(tid: str) -> None:
+    """아카이브된 스레드에 게시하기 전에 연다(공개 스레드는 새 글에서 자동 unarchive 되지만
+    명시적으로 연다). 실패해도 게시를 막지 않는다(자동 unarchive 에 맡긴다)."""
+    code, _ = api("PATCH", f"/channels/{tid}", {"archived": False})
+    print(f"open thread {tid} -> {code}", flush=True)
+
+
+def _result_thread_for(state: dict, tid: str, req_msg: dict) -> str | None:
+    """원 요청 메시지에 결과 스레드를 확보한다. 이미 있으면 그 id 를, 없으면 만든다.
+
+    결과는 이 스레드에 넣는다(부모 채널엔 포인터만). 스레드는 지우지 않고 아카이브한다.
+    """
+    rthreads = state.setdefault("result_threads", {})
+    cached = rthreads.get(tid)
+    if cached:
+        code, ch = api("GET", f"/channels/{cached}")
+        if code == 200 and isinstance(ch, dict):
+            return cached
+        rthreads.pop(tid, None)
+    if not req_msg.get("message_id") or req_msg["message_id"] in ("0", 0):
+        return None
+    req_title = (req_msg.get("title") or "").strip()
+    if not req_title:
+        code, m = api("GET",
+                      f"/channels/{req_msg['channel_id']}/messages/{req_msg['message_id']}")
+        if code == 200 and isinstance(m, dict):
+            content = (m.get("content") or "").strip()
+            if content:
+                req_title = content.splitlines()[0]
+    task_title = _task_title_from_queue(tid)
+    name = _result_thread_name(tid, req_title, task_title)
+    code, th = api("POST",
+                   f"/channels/{req_msg['channel_id']}/messages/{req_msg['message_id']}/threads",
+                   {"name": name, "auto_archive_duration": THREAD_ARCHIVE_DURATION})
+    if code in (200, 201) and isinstance(th, dict) and th.get("id"):
+        rthreads[tid] = th["id"]
+        wm = state.setdefault("result_sweep_watermark", {})
+        wm.setdefault(th["id"], str(req_msg["message_id"]))
+        save_state(state)
+        print(f"result thread created {tid} -> {th['id']}", flush=True)
+        return th["id"]
+    print(f"result thread create failed {code} {th}", flush=True)
+    return None
+
+
+def _post_pointer(state: dict, parent_ch: str, tid: str, thread_id: str,
+                  status_key: str, title: str) -> None:
+    """부모 채널에 '결과 → 스레드' 포인터 한 줄을 남긴다(스레드 링크 포함)."""
+    if not parent_ch or parent_ch == thread_id:
+        return
+    icon = _status_icon(status_key)
+    content = f"{icon} 결과 → <#{thread_id}>"
+    if title:
+        content += f" · {title}"[:1900]
+    code, _ = api("POST", f"/channels/{parent_ch}/messages",
+                  {"content": content[:1900], "allowed_mentions": {"parse": []}})
+    print(f"pointer {tid} -> {code} (parent {parent_ch}, thread {thread_id})", flush=True)
+
+
+def _emit_result_decisions(state: dict, tid: str, res: dict) -> None:
+    """결과 payload 에 결정이 있으면 각각 decision_requests 토픽으로 올린다(별도 스레드).
+
+    브리지의 _post_new_questions 가 이 토픽을 소비해 질문 스레드를 만든다 — 즉 'router.sh ask'
+    와 같은 경로다. 부모 채널 요약에 섞지 않고 결정마다 스레드를 따로 만든다.
+    """
+    decs = res.get("decisions")
+    if not isinstance(decs, list) or not decs:
+        return
+    emitted = state.setdefault("result_decisions_emitted", [])
+    for i, d in enumerate(decs):
+        if not isinstance(d, dict):
+            continue
+        rid = f"{tid}-dec{i}"
+        if rid in emitted:
+            continue
+        payload = dict(d)
+        payload.setdefault("request_id", rid)
+        payload.setdefault("task_id", tid)
+        if res.get("session") and not payload.get("session"):
+            payload["session"] = res.get("session")
+        if produce(REQ_TOPIC, payload):
+            emitted.append(rid)
+            state["result_decisions_emitted"] = emitted[-500:]
+            save_state(state)
+            print(f"result decision emitted {rid}", flush=True)
+
+
 def _question_live(meta: dict, now=None) -> bool:
     """질문 스레드가 지금 결과를 받을 수 있는지.
 
@@ -1261,35 +1361,20 @@ def _reply_result_sync(state: dict) -> None:
             {"type": 2, "style": 3, "label": "확인", "custom_id": button_cid},
         ]}]
 
-        # 대상 채널 결정.
-        # (1) 살아있는 질문이 있으면 → 부모 채널(아래 주석).
-        # (2) 일반 요청 → **부모 채널**(요청이 올라온 채널)에 직접 게시.
-        #   결과를 원 요청 메시지에 딸린 스레드로 보내면, 그 스레드는 채널 본문에 보이지
-        #   않고 확인 버튼을 누르거나 정리 규칙에 걸리면 통째로 사라져 사용자가 결과를
-        #   못 본다(2026-12-11 실측: 승관님 "결과는 발행되었는데 나한테 디스코드로 보고는
-        #   안되었네"). 그래서 일반 요청 결과도 요청이 올라온 채널에 직접 올리고, 원 요청
-        #   메시지에 대한 답장(message_reference)으로 붙여 맥락을 유지한다.
+        # 대상 스레드 결정. 결과는 **요청/작업별 스레드**에 넣고(승관님 2026-12-11 지시),
+        # 부모 채널엔 포인터 한 줄만 둔다. 스레드는 지우지 않고 아카이브한다.
+        #   (1) 일반 요청 → 원 요청 메시지에 결과 스레드 확보/재사용(_result_thread_for).
+        #   (2) 결정 질문 → 그 질문의 스레드(thread_id)에 결과를 답장.
+        parent_ch = state.get("channel_id")
         target_ch = None
         is_result_thread = False
         thread_q_meta = None  # 결과를 답장하는 대상이 '질문 스레드'일 때 그 메타
         if q_meta and q_meta.get("thread_id") and not q_meta.get("cleaned"):
-            due = q_meta.get("cleanup_due")
-            if due is not None and int(due) <= now:
-                # 정리 예정 시각이 지났다 → 곧 삭제된다. 404 를 피하려 답장하지 않고 로그만.
-                print(f"skip result reply {tid}: question thread {q_meta['thread_id']} "
-                      f"cleanup_due passed ({due} <= {now})", flush=True)
-                replied.append(key)
-                state["replied_results"] = replied[-500:]
-                offs[part] = nxt
-                save_state(state)
-                continue
-            # 결과(확인 버튼)는 **부모 채널**에 올린다. 질문 스레드는 답 후 THREAD_CLEANUP_SECS(5분)
-            # 뒤 통째로 삭제되므로, 그 안에 버튼을 두면 버튼이 스레드와 함께 사라져 누를 수 없다
-            # (실측: 승관님 "버튼을 눌려도 처리가 안 됩니다" — 결과가 질문 스레드 res:2:53 에
-            # 올라간 뒤 5분 뒤 스레드 삭제). 스레드 삭제 규칙은 그대로 두고, 결과 메시지만
-            # 버튼이 살아남는 부모 채널로 보낸다. thread_q_meta 는 유지해 cleanup_due 를 잡는다.
-            target_ch = state.get("channel_id") or q_meta.get("parent_id")
+            # 질문 스레드가 아직 살아있으면(아카이브 포함) 그 스레드에 결과를 답장한다.
+            target_ch = q_meta["thread_id"]
             thread_q_meta = q_meta
+            parent_ch = state.get("channel_id") or q_meta.get("parent_id")
+            _ensure_thread_open(target_ch)
         elif from_questions:
             # 결정 질문인데 스레드가 없다(정리됨/옛 기록) → 답장할 곳이 없다. 로그만.
             print(f"skip result reply {tid}: question {matched_key} has no live thread "
@@ -1300,30 +1385,20 @@ def _reply_result_sync(state: dict) -> None:
             save_state(state)
             continue
         if not target_ch and not from_questions:
-            # 일반 요청 결과는 요청이 올라온 채널(보통 q-keyring 부모 채널)로 직접 보낸다.
-            # 결과 스레드를 만들지 않는다 — 스레드는 채널 본문에 보이지 않고 소멸한다.
-            target_ch = meta.get("channel_id") or state.get("channel_id")
-            is_result_thread = False
-        if not target_ch:
-            if thread_q_meta is not None:
-                # 질문 결과는 절대 질문 스레드로 되돌리지 않는다(5분 뒤 스레드째 삭제 →
-                # 버튼 소멸). 부모 채널도 못 찾았으면 그냥 스킵하고 로그만(다음 폴링 재시도).
-                print(f"skip result reply {tid}: no parent channel for question {matched_key} "
-                      f"(refuse to post button into disposable thread)", flush=True)
-                replied.append(key)
-                state["replied_results"] = replied[-500:]
-                offs[part] = nxt
-                save_state(state)
-                continue
-            # 일반 요청: 요청 채널도 못 찾았다 → 부모 채널로 폴백
-            target_ch = state.get("channel_id") or meta.get("channel_id")
+            # 일반 요청 → 원 요청 메시지에 결과 스레드 확보/재사용(지우지 않는다).
+            target_ch = _result_thread_for(state, matched_key, meta)
+            is_result_thread = bool(target_ch)
             if not target_ch:
-                print(f"skip result reply {tid}: no target channel for {matched_key}", flush=True)
-                replied.append(key)
-                state["replied_results"] = replied[-500:]
-                offs[part] = nxt
-                save_state(state)
-                continue
+                # 스레드를 못 만들었다(원 메시지 없음 등) → 부모 채널로 폴백(포인터 없이 본문 게시).
+                target_ch = meta.get("channel_id") or state.get("channel_id")
+                is_result_thread = False
+        if not target_ch:
+            print(f"skip result reply {tid}: no target channel for {matched_key}", flush=True)
+            replied.append(key)
+            state["replied_results"] = replied[-500:]
+            offs[part] = nxt
+            save_state(state)
+            continue
         ref = None
         if not is_result_thread and not (q_meta and q_meta.get("thread_id") == target_ch):
             if meta.get("message_id"):
@@ -1507,15 +1582,23 @@ def _reply_result_sync(state: dict) -> None:
                 continue
             replied.append(key)
             state["replied_results"] = replied[-500:]
-            # 질문 스레드에 결과를 답장했으면, 그제야 스레드 정리 시각을 잡는다(결과 답장 후 정리).
-            # 단 **답한 질문에만**. 미답변 질문에 cleanup_due 를 잡으면 cleanup_threads 가
-            # 답변 전엔 스킵하다가, 5분 뒤 도착한 후속 결과가 마감 경과로 버려지고 스레드는
-            # 답변 때까지 안 지워지는 상태가 된다. 미답변이면 손대지 않고, 답변 시 mark_answered
-            # 가 result_pending/hold_until 을 세우게 둔다.
+            # 결과 스레드(일반 요청)면 부모 채널에 포인터 한 줄을 남긴다.
+            if is_result_thread and parent_ch and parent_ch != target_ch:
+                _post_pointer(state, parent_ch, matched_key, target_ch, status_key, title)
+            # 결과 payload 에 결정이 있으면 각각 별도 스레드로 올린다(부모 요약에 섞지 않음).
+            try:
+                _emit_result_decisions(state, matched_key, res)
+            except Exception:
+                traceback.print_exc()
+            # 스레드는 **지우지 않는다**. 결과를 올린 직후엔 열어 두고, THREAD_CLEANUP_SECS
+            # 뒤 cleanup_threads 가 **아카이브(접기)** 한다(삭제 아님). 승관님이 나중에
+            # 열어볼 수 있어야 하므로 DELETE 는 쓰지 않는다.
             if thread_q_meta is not None and thread_q_meta.get("answered"):
-                thread_q_meta["cleanup_due"] = int(time.time()) + THREAD_CLEANUP_SECS
                 thread_q_meta["result_pending"] = False
                 thread_q_meta.pop("hold_until", None)
+                thread_q_meta["cleanup_due"] = int(time.time()) + THREAD_CLEANUP_SECS
+            # 결과 스레드는 바로 접지 않는다. 24h 스윕(sweep_channel)이 **아카이브**로 접는다
+            # (삭제 아님) — 승관님이 그때까지 열어볼 수 있게.
         offs[part] = nxt
         save_state(state)
 
@@ -1905,9 +1988,11 @@ def cleanup_threads(state: dict) -> None:
                 continue
         tid = meta.get("thread_id")
         if tid:
-            ok = delete_thread_and_anchor(state, tid, meta.get("parent_id")) == 0
+            # 스레드는 삭제하지 않고 아카이브(접기)만 한다 — 승관님이 나중에 열어볼 수 있게.
+            ok = archive_thread(state, tid)
             if ok:
                 meta["cleaned"] = True
+                meta["archived"] = True
                 meta.pop("cleanup_due", None)
                 meta.pop("result_pending", None)
                 meta.pop("hold_until", None)
@@ -2023,8 +2108,8 @@ def sweep_parent_channel(state: dict, bot_id: str | None, force: bool = False) -
             last_post = last_post_by_thread.get(th, 0)
             if last_post and now - last_post < CHANNEL_KEEP_SECS:
                 continue
-        delete_thread_and_anchor(state, th, ch)
-        print(f"result thread sweep {tid} ({th}) done", flush=True)
+        archive_thread(state, th)
+        print(f"result thread sweep {tid} ({th}) archived (kept)", flush=True)
         rthreads.pop(tid, None)
     state["result_threads"] = rthreads
     save_state(state)
@@ -2068,9 +2153,9 @@ def sweep_orphan_threads(state: dict, ch: str, force: bool = False) -> None:
             continue
         if not force and now - created_ms / 1000 < CHANNEL_KEEP_SECS:
             continue
-        delete_thread_and_anchor(state, tid, ch)
+        archive_thread(state, tid)
         removed += 1
-    print(f"orphan thread sweep: removed {removed}, skipped {skipped_other} other-system", flush=True)
+    print(f"orphan thread sweep: archived {removed}, skipped {skipped_other} other-system", flush=True)
 
 
 def resolve_index(meta: dict, idx: int) -> str:
@@ -2108,14 +2193,11 @@ class Bridge:
                     # ACK 실패 = 디스코드 UI 에 "상호작용 실패"가 뜬다. 원인 추적용 로그.
                     print(f"interaction ACK failed cid={cid} -> {acode}", flush=True)
                 if rm:
-                    # 결과 스레드면 스레드 자체를 삭제, 아니면 메시지만 삭제.
+                    # 결과 스레드면 **삭제하지 않고 아카이브**만 한다(승관님이 나중에 열어볼 수 있게).
+                    # 추적은 유지해 sweep 이 스레드를 지우지 않게 한다. 아니면 메시지만 삭제.
                     if rm.get("thread_id"):
-                        delete_thread_and_anchor(self.state, rm["thread_id"], rm.get("parent_id"))
-                        print(f"result ack delete thread {rm['thread_id']} done", flush=True)
-                        # result_threads 추적에서도 제거
-                        for t, th in list(self.state.get("result_threads", {}).items()):
-                            if th == rm["thread_id"]:
-                                self.state["result_threads"].pop(t, None)
+                        archive_thread(self.state, rm["thread_id"])
+                        print(f"result ack archive thread {rm['thread_id']} done (kept, not deleted)", flush=True)
                         self.state.get("result_msgs", {}).pop(cid, None)
                     else:
                         # #8: 이어지는 조각을 먼저 지운다. 실패한 id 는 남겨 재시도 가능하게

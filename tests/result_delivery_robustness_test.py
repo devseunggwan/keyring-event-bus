@@ -159,6 +159,9 @@ def run_reply(state, results, post_script, delete_script=None, patch_script=None
         return [{"partition": 0, "offset": i, "parsed": r} for i, r in enumerate(results)]
 
     def fake_api(method, path, body=None):
+        if method == "POST" and path.endswith("/threads"):
+            # 결과 스레드 생성(원 요청 메시지에 딸린 스레드).
+            return 200, {"id": "TH-created"}
         if method == "POST" and path.startswith("/channels/") and path.endswith("/messages"):
             posts.append({"path": path, "body": body})
             return post_q.pop(0) if post_q else (200, {"id": "extra"})
