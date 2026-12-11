@@ -755,14 +755,33 @@ def _status_color(key: str) -> int:
     return STATUS_COLORS.get(key, 0x95A5A6)  # 모르는 상태는 회색
 
 
+RESULT_TITLE_SUMMARY_LIMIT = 60  # summary 에서 뽑는 결과 제목 최대 길이
+
+
 def _result_embed_title(tid: str, req_title: str | None,
-                        task_title: str | None, status_key: str) -> str:
-    """결과 embed 제목 = 아이콘 + 요청 주제. task_id 는 절대 넣지 않는다(순수)."""
+                        task_title: str | None, status_key: str,
+                        result_title: str | None = None,
+                        summary: str | None = None) -> str:
+    """결과 embed 제목 = 아이콘 + **결과가 무엇인지**. task_id 는 절대 넣지 않는다(순수).
+
+    결과 제목은 '무엇을 했는지'를 말해야 한다. 예전엔 요청 제목(사용자가 시킨 문장)을
+    그대로 제목으로 써서, 나중에 채널을 보면 무슨 결과인지 알 수 없고 사용자 말이 반복된
+    것처럼 보였다(2026-12-11 실측: 승관님 "도대체 왜 디스코드로 응답을 안보내냐"). 그래서
+    요청 제목은 제목 후보에서 **뺀다**(본문 '요청' 필드로 내려 맥락만 남긴다).
+
+    우선순위: 결과 payload 의 title → summary 첫 문장(60자 이내) → task_title → 폴백.
+    """
     icon = _status_icon(status_key)
-    for raw in (req_title, task_title):
-        name = _clean_thread_name(raw or "", EMBED_TITLE_LIMIT - 3)
-        if name and name != tid:
-            return f"{icon} {name}"[:EMBED_TITLE_LIMIT]
+    name = ""
+    if isinstance(result_title, str) and result_title.strip():
+        name = _clean_thread_name(result_title, EMBED_TITLE_LIMIT - 3)
+    if not name and isinstance(summary, str) and summary.strip():
+        first = summary.strip().splitlines()[0].strip()
+        name = _clean_thread_name(first, RESULT_TITLE_SUMMARY_LIMIT)
+    if not name:
+        name = _clean_thread_name(task_title or "", EMBED_TITLE_LIMIT - 3)
+    if name and name != tid:
+        return f"{icon} {name}"[:EMBED_TITLE_LIMIT]
     return f"{icon} 요청 처리 결과"
 
 
@@ -1041,11 +1060,15 @@ def _chunk_field_value(value: str, limit: int) -> list[str]:
     return out
 
 
-def _build_result_fields(res: dict, meta: dict, is_suffix: bool) -> list[dict]:
+def _build_result_fields(res: dict, meta: dict, is_suffix: bool,
+                         req_title: str | None = None) -> list[dict]:
     """결과에서 구조화 필드를 뽑는다(순수). 본문에 task_id 를 넣지 않기 위한 자리.
 
     다음 행동이 필드 한도(1024자)를 넘으면 **끝을 버리지 않고** 이어지는 필드
     ("다음 행동 (2)", …)로 나눈다. 짧은 값은 한 필드 그대로.
+
+    요청 제목은 결과 제목에서 빠졌으므로 **'요청' 필드로 내려** 맥락만 남긴다(후속은
+    '이어받은 작업' 필드). 결과 제목이 '무엇을 했는지'를 말하게 하기 위함이다.
     """
     fields: list[dict] = []
     if is_suffix:
@@ -1053,6 +1076,10 @@ def _build_result_fields(res: dict, meta: dict, is_suffix: bool) -> list[dict]:
         if parent_title:
             fields.append({"name": "이어받은 작업", "value": parent_title,
                            "inline": False})
+    else:
+        rt = _clean_thread_name(req_title or "", EMBED_FIELD_VALUE_LIMIT)
+        if rt:
+            fields.append({"name": "요청", "value": rt, "inline": False})
     nxt = res.get("next_action") or res.get("next") or ""
     if not isinstance(nxt, str):
         try:
@@ -1302,11 +1329,14 @@ def _reply_result_sync(state: dict) -> None:
             if meta.get("message_id"):
                 ref = {"message_id": meta["message_id"], "fail_if_not_exists": False}
 
-        # 제목 = 아이콘 + 요청 주제(task_id 노출 금지). 후속이면 부모 제목을 필드로.
+        # 제목 = 아이콘 + '결과가 무엇인지'(요청 문장이 아니라). 요청 제목은 '요청' 필드로
+        # 내려 맥락만 남긴다. 후속이면 부모 제목을 필드로.
         req_title = (meta.get("title") or "").strip()
         task_title = _task_title_from_queue(matched_key)
-        title = _result_embed_title(tid, req_title, task_title, status_key)
-        fields = _build_result_fields(res, meta, is_suffix)
+        res_title = res.get("title") if isinstance(res.get("title"), str) else None
+        title = _result_embed_title(tid, req_title, task_title, status_key,
+                                    result_title=res_title, summary=summary)
+        fields = _build_result_fields(res, meta, is_suffix, req_title=req_title)
 
         # embed 생성. 실패하면 기존 평문으로 폴백(원문 유실 방지).
         messages = None
@@ -1328,8 +1358,14 @@ def _reply_result_sync(state: dict) -> None:
                 # 확인 버튼은 조각을 다 올린 뒤 첫 메시지에 PATCH 로 붙인다(#2):
                 # 게시 도중 클릭이 와도 result_msgs 가 이미 완전한 묶음을 갖고 있다.
                 payload = {"embeds": embeds, "allowed_mentions": {"parse": []}}
-                if mi == 0 and ref:
-                    payload["message_reference"] = ref
+                if mi == 0:
+                    # embed 미리보기가 안 뜨는 클라이언트에서 빈 메시지처럼 보이지 않게,
+                    # 첫 메시지에 제목 한 줄을 content 폴백으로 둔다(embed 와 중복돼도
+                    # 본문은 채널에서 바로 읽히는 게 낫다). content 는 embed 6000자 예산과
+                    # 별개(메시지 2000자 한도)라 안전하다.
+                    payload["content"] = title[:1900] if title else ""
+                    if ref:
+                        payload["message_reference"] = ref
                 mcode, mmsg, rl = _post_with_retry(f"/channels/{target_ch}/messages", payload)
                 print(f"replied result {tid} -> {mcode} (thread {target_ch}, embed msg {mi})", flush=True)
                 if mcode not in (200, 201) or not isinstance(mmsg, dict) or not mmsg.get("id"):

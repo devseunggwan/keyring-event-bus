@@ -328,7 +328,7 @@ posts, deletes, stL1 = stub_run_scripted(
     stL1, [{"task_id": "req-P", "status": "done", "summary": _long}], NOW,
     post_script=[(200, {"id": "m1"}), (500, {})],
     delete_script=[(500, {})])  # 첫 메시지 삭제 실패
-plaintext_posts = [p for p in posts if "content" in (p.get("body") or {})]
+plaintext_posts = [p for p in posts if "content" in (p.get("body") or {}) and "embeds" not in (p.get("body") or {})]
 check("L1 no plaintext fallback when survivor retained", 0, len(plaintext_posts))
 check("L1 survivor tracked under button", "m1",
       (stL1.get("result_msgs", {}).get("res:0:0", {}) or {}).get("message_id"))
@@ -341,7 +341,7 @@ posts, deletes, stL2 = stub_run_scripted(
     stL2, [{"task_id": "req-P", "status": "done", "summary": _long}], NOW,
     post_script=[(200, {"id": "m1"}), (500, {}), (200, {"id": "fb"})],
     delete_script=[(204, {})])  # 첫 메시지 삭제 성공
-plaintext_posts = [p for p in posts if "content" in (p.get("body") or {})]
+plaintext_posts = [p for p in posts if "content" in (p.get("body") or {}) and "embeds" not in (p.get("body") or {})]
 check("L2 일시 실패 전체 롤백 → 평문 폴백 없음(#4)", 0, len(plaintext_posts))
 check("L2 추적 없음(재전달 대기)", None,
       (stL2.get("result_msgs", {}).get("res:0:0", {}) or {}).get("message_id"))

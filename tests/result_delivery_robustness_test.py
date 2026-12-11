@@ -214,7 +214,7 @@ posts7, deletes7, _, st7 = run_reply(
     post_script=[(200, {"id": "m1"}), (500, {})],  # 첫 조각 성공, 다음 조각 실패
     delete_script=[(500, {})],                     # 앞 조각 삭제 실패(스레드에 남음)
 )
-plaintext7 = [p for p in posts7 if "content" in (p.get("body") or {})]
+plaintext7 = [p for p in posts7 if "content" in (p.get("body") or {}) and "embeds" not in (p.get("body") or {})]
 check("#7 앞 조각 남음 → 전문 평문 재전송 없음", 0, len(plaintext7))
 pend = st7.get("pending_result_deliveries") or {}
 check("#7 pending 등록됨", 1, len(pend))
