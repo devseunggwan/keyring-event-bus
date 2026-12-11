@@ -61,6 +61,8 @@ THREAD_RESULT_HOLD_MAX_SECS = 1800   # 답한 뒤 결과 답장을 기다리는 
 CHANNEL_SWEEP_INTERVAL = 1800   # q-keyring 채널 주기 청소 간격 (30분)
 CHANNEL_KEEP_SECS = 86400       # 봇 메시지 보존 기간 (24시간)
 SWEEP_MAX_DELETE = 50           # 한 번 청소에서 지울 최대 개수 (레이트리밋 방지)
+PARENT_SWEEP_MAX_PAGES = 10     # 부모 채널 복구 스캔 한 폴당 최대 페이지(레이트리밋 방지)
+PARENT_SWEEP_PAGE_LIMIT = 20    # 부모 채널 복구 스캔 페이지당 메시지 수
 
 # ---- 결정 질문 맥락 라벨 (요청 본문에서 뽑아 v2 필드로 싣는다)
 CONTEXT_LABELS = {
@@ -2462,15 +2464,84 @@ class Bridge:
         collected.reverse()  # 오래된 것부터 처리하도록(여기서 딱 한 번)
         return collected, complete
 
+    def _recent_channel_messages(self, ch: str) -> tuple[list[dict], bool]:
+        """부모 채널의 최근 메시지를 복구 지점(watermark)까지 거꾸로 페이징해 모은다.
+
+        일반 요청 결과를 부모 채널로 직접 올리면서, 짧은 결과가 여럿 쌓이면 최신 20개
+        창이 결과로 가득 차 게이트웨이가 놓친 사용자 요청이 스캔에서 가려질 수 있다
+        (PR #28 리뷰 Major). 그래서 최신 N개만 보지 않고, 마지막으로 회수한 지점
+        (`parent_sweep_watermark`)에 닿을 때까지 `before` 로 거꾸로 읽는다.
+
+        반환: (messages_oldest_first, complete).
+          complete=True  = 이전 워터마크(또는 채널 시작)까지 빠짐없이 덮었다 → 워터마크 전진 가능.
+          complete=False = HTTP 오류·페이지 상한으로 중간에 멈춤 → 워터마크 보존(다음 폴에서 이어 덮음).
+
+        워터마크는 여기서 전진시키지 않는다 — 수집이 **성공한 뒤** 호출자(sweep_channel)가
+        전진시킨다. 재발행 방지는 durable `seen_messages` 로 한다.
+        """
+        watermarks = self.state.setdefault("parent_sweep_watermark", {})
+        wm = watermarks.get(ch)  # 이 id 이하(<=)는 이미 봤다.
+        collected: list[dict] = []
+        before = None
+        pages = 0
+        reached = False
+        complete = False
+        # 첫 스캔(워터마크 없음): 히스토리를 통째로 훑어 과거 사용자 글을 재발행하지 않도록,
+        # 최신 메시지 1개로 안전한 복구 경계만 세운다(지금부터 앞으로만 회수).
+        if not wm:
+            tc, first = api("GET", f"/channels/{ch}/messages?limit=1")
+            if tc == 200 and isinstance(first, list) and first:
+                return [{"id": first[0].get("id"), "_baseline": True}], True
+            return [], False
+        while pages < PARENT_SWEEP_MAX_PAGES:
+            q = f"/channels/{ch}/messages?limit={PARENT_SWEEP_PAGE_LIMIT}"
+            if before:
+                q += f"&before={before}"
+            tc, msgs = api("GET", q)
+            if tc != 200 or not isinstance(msgs, list):
+                break  # HTTP 오류 → 갭 남음, complete=False
+            if not msgs:
+                complete = True
+                break
+            pages += 1
+            for m in msgs:
+                mid = m.get("id")
+                if wm and _id_le(mid, wm):
+                    reached = True
+                    break
+                collected.append(m)
+            if reached:
+                complete = True  # 이전 워터마크에 닿음 → 이전 갭 다 덮음
+                break
+            if len(msgs) < PARENT_SWEEP_PAGE_LIMIT:
+                complete = True  # 더 오래된 메시지 없음 → 끝까지 덮음
+                break
+            before = msgs[-1].get("id")  # 이 페이지에서 가장 오래된 것의 before 로 계속
+        collected.reverse()  # 오래된 것부터 처리하도록(여기서 딱 한 번)
+        return collected, complete
+
     def sweep_channel(self) -> None:
         """게이트웨이가 놓친 메시지를 REST 로 주워온다(백업 입구)."""
         ch = self.state.get("channel_id")
         if not ch:
             return
         # 1) 부모 채널: 사용자 글 → 새 요청
-        code, msgs = api("GET", f"/channels/{ch}/messages?limit=20")
-        if code == 200 and isinstance(msgs, list):
-            for m in reversed(msgs):
+        #    최신 20개만 보면, 일반 요청 결과가 부모 채널로 직접 올라오면서 짧은 결과가
+        #    여럿 쌓였을 때 게이트웨이가 놓친 사용자 요청이 창 밖으로 밀려 가려진다(PR #28
+        #    리뷰 Major). 그래서 이전 복구 지점(watermark)까지 `before` 로 거꾸로 페이징해
+        #    회수하고, **수집이 끝까지 성공(complete)하고 그 안의 글이 모두 정상 ingest 된
+        #    뒤에만** 워터마크를 전진시킨다. 한 폴당 페이지 수에 상한을 둬 레이트리밋을 막고,
+        #    상한/오류로 못 덮었으면 워터마크를 보존해 다음 폴에서 이어 덮는다.
+        ch_msgs, ch_complete = self._recent_channel_messages(ch)
+        if ch_msgs and len(ch_msgs) == 1 and ch_msgs[0].get("_baseline"):
+            # 첫 스캔: 히스토리는 ingest 하지 않고 최신 id 로 기준선만 세운다.
+            if ch_complete and ch_msgs[0].get("id"):
+                self.state.setdefault("parent_sweep_watermark", {})[ch] = ch_msgs[0]["id"]
+                save_state(self.state)
+                print(f"sweep channel {ch}: baseline watermark set to {ch_msgs[0]['id']} (no history ingest)", flush=True)
+        else:
+            all_ok = True
+            for m in ch_msgs:  # 오래된 → 최신
                 a = m.get("author") or {}
                 if a.get("bot") or str(a.get("id")) != str(USER_ID):
                     continue
@@ -2480,7 +2551,21 @@ class Bridge:
                 text = (m.get("content") or "").strip()
                 if not text:
                     continue
-                self._ingest(ch, mid, text)
+                # _ingest 는 이미 본 메시지/발행 실패 시 False. 발행 실패면 워터마크를
+                # 전진시키지 않아 다음 폴에서 재시도되게 한다(#10).
+                try:
+                    if not self._ingest(ch, mid, text):
+                        # seen_messages 에 이미 있는 메시지(정상 스킵)는 실패가 아니다.
+                        if mid not in (self.state.get("seen_messages") or []):
+                            all_ok = False
+                except Exception:
+                    traceback.print_exc()
+                    all_ok = False
+            if ch_complete and all_ok and ch_msgs:
+                self.state.setdefault("parent_sweep_watermark", {})[ch] = ch_msgs[-1]["id"]
+                save_state(self.state)
+            elif ch_msgs:
+                print(f"sweep channel {ch}: incomplete scan (complete={ch_complete}, ok={all_ok}) — watermark preserved", flush=True)
         # 2) 우리가 만든 결정 스레드: 미답 스레드의 사용자 자유 문장 답 회수(백업)
         code, data = api("GET", f"/channels/{ch}/threads/active")
         if code == 200 and isinstance(data, dict):

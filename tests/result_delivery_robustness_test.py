@@ -315,7 +315,11 @@ class _SweepB:
         self.state = state
         self.ingested = []
     _recent_thread_messages = db.Bridge._recent_thread_messages
+    _recent_channel_messages = db.Bridge._recent_channel_messages
     sweep_channel = db.Bridge.sweep_channel
+    def _ingest(self, ch, mid, text):
+        self.ingested.append(mid)
+        return True
     def _ingest_thread(self, ch, mid, text):
         self.ingested.append(mid)
         return True
@@ -385,6 +389,73 @@ try:
 finally:
     restore()
 check("#9 캐시 eviction 후에도 u2 재발행 없음(seen_here)", 0, len([m for m in bS9.ingested if m == "u2"]))
+
+# ---------------------------------------------------------------- PR #28 리뷰 Major:
+# 부모 채널에 결과가 20건 넘게 쌓여도, 게이트웨이가 놓친 사용자 요청이 복구 스캔에서 발견된다.
+# (예전엔 최신 20개만 읽어, 짧은 결과 20건이 창을 채우면 그 아래 놓친 요청이 가려졌다.)
+# _recent_channel_messages 가 watermark 까지 before 페이징해 회수하는지 검증한다.
+class _ChanB:
+    def __init__(self, state):
+        self.state = state
+        self.ingested = []
+    _recent_channel_messages = db.Bridge._recent_channel_messages
+    sweep_channel = db.Bridge.sweep_channel
+    def _ingest(self, ch, mid, text):
+        self.ingested.append(mid)
+        return True
+    def _ingest_thread(self, ch, mid, text):
+        return True
+
+
+# 사용자 요청 1건(놓친 것)이 오래된 쪽에 있고, 그 뒤로 결과(봇) 20건이 부모 채널을 채운 상황.
+# watermark = "100" 은 그 이전(<=100)은 이미 봤다는 뜻. 놓친 요청 id "150" 은 watermark 위,
+# 결과 20건 id "151".."170" 이 그 위에 쌓였다. 최신 20개(limit=20)만 보면 151~170 만 보이고
+# 150 은 창 밖으로 밀린다. 페이지네이션은 before 로 내려가 150 까지 회수해야 한다.
+_missed = {"id": "150", "author": {"id": "1111"}, "content": "놓친 요청"}
+_bot_results = [{"id": str(151 + i), "author": {"id": "9999", "bot": True},
+                 "content": ""} for i in range(20)]
+# API: 최신 페이지(limit=20, before 없음)는 결과 20건, before=151 이면 150 이 나온다.
+def _chan_api(method, path, body=None):
+    if method == "GET" and "/channels/PARENT/threads/active" in path:
+        return 200, {"threads": []}
+    if method == "GET" and "/channels/PARENT/messages" in path:
+        # 실제 Discord 는 **최신순(newest-first)** 으로 준다.
+        if "before=" in path:
+            return 200, [_missed]  # 150 이하 → 여기서 watermark(100)에 닿음
+        return 200, list(reversed(_bot_results))  # 최신 20개(170..151)는 전부 봇 결과
+    return 200, {}
+
+bCh = _ChanB({"channel_id": "PARENT",
+              "parent_sweep_watermark": {"PARENT": "100"},
+              "seen_messages": [], "result_threads": {}, "questions": {}})
+db.api = _chan_api
+db.save_state = lambda s: None
+try:
+    bCh.sweep_channel()
+finally:
+    restore()
+check("PR28 놓친 요청이 20건 결과 너머에서 발견됨", ["150"], bCh.ingested)
+check("PR28 워터마크 전진(가장 최신 id)", "170",
+      (bCh.state.get("parent_sweep_watermark") or {}).get("PARENT"))
+
+# 페이지 상한/오류로 못 덮으면 워터마크를 보존해 다음 폴에서 이어 덮는다.
+bCh2 = _ChanB({"channel_id": "PARENT",
+               "parent_sweep_watermark": {"PARENT": "100"},
+               "seen_messages": [], "result_threads": {}, "questions": {}})
+def _chan_api_err(method, path, body=None):
+    if method == "GET" and "/channels/PARENT/threads/active" in path:
+        return 200, {"threads": []}
+    if method == "GET" and "/channels/PARENT/messages" in path:
+        return 500, {}  # 모든 페이지 오류 → complete=False
+    return 200, {}
+db.api = _chan_api_err
+db.save_state = lambda s: None
+try:
+    bCh2.sweep_channel()
+finally:
+    restore()
+check("PR28 오류 시 워터마크 보존", "100",
+      (bCh2.state.get("parent_sweep_watermark") or {}).get("PARENT"))
 
 print("----")
 print(f"RESULT: pass={pass_n} fail={fail_n}")
