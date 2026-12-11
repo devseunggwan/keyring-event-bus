@@ -73,6 +73,17 @@ if [[ "$KEYRING_HOOK_DRY_RUN" != "1" ]]; then
   fi
 fi
 
+# 이미 정리된 채팅(chat_closed.jsonl 의 status=closed)은 다시 깨우지 않는다.
+# chat_reaper 가 낡은 상태를 내도 여기서 한 번 더 걸러 같은 정리 목록으로 콘솔을 반복 호출하지 않게 한다.
+CLOSED_FILE="$KEYRING_BUS_ROOT/state/chat_closed.jsonl"
+if [[ -f "$CLOSED_FILE" ]]; then
+  CLOSED_CHATS="$(jq -r 'select(.status=="closed") | .chat_id // empty' "$CLOSED_FILE" 2>/dev/null | sort -u | jq -R . | jq -s . 2>/dev/null || echo '[]')"
+else
+  CLOSED_CHATS="[]"
+fi
+REAP="$(printf '%s' "$REAP" | jq -c --argjson closed "$CLOSED_CHATS" \
+  '[ .[] | select(.chat_id as $c | ($closed | index($c)) | not) ]' 2>/dev/null || echo '[]')"
+
 PAYLOAD="$(jq -cn --argjson hw "$HW" --argjson last "$LAST" --argjson results "$NEW" --argjson reap_ready "$REAP" \
   '{high_watermark:$hw, previous:$last, results:$results, reap_ready:$reap_ready}')"
 
