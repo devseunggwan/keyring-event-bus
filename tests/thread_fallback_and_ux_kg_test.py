@@ -217,6 +217,165 @@ def test_mark_answered_unmatched_keeps_raw():
         db.produce = _o_produce
 
 
+# ============================================================ ④ Major — 버튼 index 보존 / 정확 일치 우선
+def test_button_index_preserved_over_whitespace_collision():
+    """options=["A B","AB"] 에서 두 번째 버튼(index 1)은 "AB"·index 1 로 기록된다(회귀 방지)."""
+    meta = {"options": [{"label": "A B"}, {"label": "AB"}]}
+    check("④ button idx1 → 'AB'", ("AB", True, 1), db.normalize_decision(meta, "AB", index=1))
+    check("④ button idx0 → 'A B'", ("A B", True, 0), db.normalize_decision(meta, "A B", index=0))
+
+
+def test_mark_answered_button_index_preserved():
+    st = {"questions": {"req-B": {"task_id": "req-B", "thread_id": "t", "channel_id": "t",
+                                  "message_id": "q", "num": 9, "answered": False, "cleaned": False,
+                                  "options": [{"label": "A B"}, {"label": "AB"}]}}}
+    _o_produce = db.produce
+    db.produce = lambda *a, **k: None
+    try:
+        with with_api(lambda m, p, b=None: (200, {})):
+            d, matched, idx = db.mark_answered("req-B", "AB", "AB", st, index=1)
+            check("④ button answer keeps 'AB' index 1", ("AB", True, 1), (d, matched, idx))
+            q = st["questions"]["req-B"]
+            check("④ meta decision 'AB'", "AB", q.get("decision"))
+            check("④ meta option index 1", 1, q.get("decision_option_index"))
+    finally:
+        db.produce = _o_produce
+
+
+def test_free_text_exact_label_before_whitespace():
+    """자유텍스트 'AB' 는 공백 제거로 'A B'(0)에 먼저 매칭되지 않고 정확 일치 'AB'(1)로 간다."""
+    meta = {"options": [{"label": "A B"}, {"label": "AB"}]}
+    check("④ free 'AB' exact-first → index 1", ("AB", True, 1), db.normalize_decision(meta, "AB"))
+    # 공백 변형은 정확 일치가 없으니 무시 매칭으로 index 0.
+    check("④ free 'A   B' whitespace → index 0", ("A B", True, 0), db.normalize_decision(meta, "A   B"))
+
+
+def test_free_text_multi_space_exact_match():
+    meta = {"options": [{"label": "공백  두개"}, {"label": "공백 두개"}]}
+    check("④ exact multi-space label matched exactly", ("공백  두개", True, 0),
+          db.normalize_decision(meta, "공백  두개"))
+
+
+# ============================================================ ⑤ Minor — 확인 POST 실패 시 아카이브 보류
+def test_ack_confirm_post_failure_defers_archive():
+    calls = []
+
+    def fake_api(method, path, body=None):
+        calls.append((method, path))
+        if method == "POST" and path == "/channels/TH-2/messages":
+            return 500, {}  # 확인 글 게시 실패
+        if method == "PATCH" and path == "/channels/TH-2":
+            return 200, {}
+        return 200, {}
+
+    state = {"result_msgs": {"res:2:2": {"channel_id": "TH-2", "message_id": "m",
+                                         "message_ids": ["m"], "thread_id": "TH-2"}}}
+    with with_api(fake_api):
+        db.ack_result_message(state, "res:2:2", {})
+    check("⑤ no archive on confirm failure", 0, len([c for c in calls if c[0] == "PATCH"]))
+    check("⑤ tracking retained on confirm failure", True, state["result_msgs"].get("res:2:2") is not None)
+
+
+def test_ack_confirm_ok_archive_fail_keeps_ack_confirmed():
+    """확인 글은 성공, 아카이브 실패 → ack_confirmed 남기고 재시도 때 중복 확인 글 없이 아카이브만."""
+    posts = []
+    patches = []
+
+    def fake_api(method, path, body=None):
+        if method == "POST" and path == "/channels/TH-3/messages":
+            posts.append(path)
+            return 200, {"id": "c"}
+        if method == "PATCH" and path == "/channels/TH-3":
+            patches.append(path)
+            return 500, {}  # 아카이브 실패
+        return 200, {}
+
+    state = {"result_msgs": {"res:3:3": {"channel_id": "TH-3", "message_id": "m",
+                                         "message_ids": ["m"], "thread_id": "TH-3"}}}
+    with with_api(fake_api):
+        db.ack_result_message(state, "res:3:3", {})
+    rm = state["result_msgs"].get("res:3:3") or {}
+    check("⑤ confirm posted once", 1, len(posts))
+    check("⑤ archive attempted", 1, len(patches))
+    check("⑤ ack_confirmed set (archive retry pending)", True, rm.get("ack_confirmed"))
+    # 두 번째 클릭: 확인 글은 다시 안 올리고 아카이브만 재시도.
+    def fake_api2(method, path, body=None):
+        if method == "POST" and path == "/channels/TH-3/messages":
+            posts.append(path)
+            return 200, {"id": "c2"}
+        if method == "PATCH" and path == "/channels/TH-3":
+            patches.append(path)
+            return 200, {}  # 이번엔 성공
+        return 200, {}
+
+    with with_api(fake_api2):
+        db.ack_result_message(state, "res:3:3", {})
+    check("⑤ no duplicate confirm on retry", 1, len(posts))
+    check("⑤ archive retried and succeeded, tracking popped", None, state["result_msgs"].get("res:3:3"))
+
+
+# ============================================================ ⑥ Minor — 캐시 GET 일시 실패 시 중복 생성 금지
+def test_cached_thread_transient_failure_no_duplicate():
+    created = []
+
+    def fake_api(method, path, body=None):
+        if method == "GET" and path == "/channels/CACHED-TH":
+            return 500, {}  # 일시 오류
+        if method == "POST" and path.endswith("/threads"):
+            created.append(path)
+            return 201, {"id": "NEW-TH"}
+        if method == "GET":
+            return 200, {"id": path.rsplit("/", 1)[-1]}
+        return 200, {}
+
+    state = {"result_threads": {"req-C": "CACHED-TH"}, "channel_id": "P",
+             "result_sweep_watermark": {}}
+    req = {"channel_id": "P", "message_id": "gone", "title": "t"}
+    with with_api(fake_api):
+        th = db._result_thread_for(state, "req-C", req)
+    check("⑥ transient GET keeps cached thread", "CACHED-TH", th)
+    check("⑥ no duplicate thread created", 0, len(created))
+
+
+def test_cached_thread_404_creates_new():
+    created = []
+
+    def fake_api(method, path, body=None):
+        if method == "GET" and path == "/channels/DEAD-TH":
+            return 404, {}
+        if method == "POST" and path.endswith("/threads"):
+            created.append(path)
+            return 201, {"id": "NEW-TH"}
+        if method == "GET":
+            return 200, {"id": path.rsplit("/", 1)[-1]}
+        return 200, {}
+
+    state = {"result_threads": {"req-D": "DEAD-TH"}, "channel_id": "P",
+             "result_sweep_watermark": {}}
+    req = {"channel_id": "P", "message_id": "gone", "title": "t"}
+    with with_api(fake_api):
+        th = db._result_thread_for(state, "req-D", req)
+    check("⑥ 404 confirms missing → new thread", "NEW-TH", th)
+
+
+def test_fallback_seeds_watermark():
+    def fake_api(method, path, body=None):
+        if method == "POST" and "/messages/" in path and path.endswith("/threads"):
+            return 404, {"code": 10008}
+        if method == "POST" and path.endswith("/threads"):
+            return 201, {"id": "FB-TH"}
+        if method == "GET":
+            return 200, {"id": path.rsplit("/", 1)[-1]}
+        return 200, {}
+
+    state = {"result_threads": {}, "channel_id": "P", "result_sweep_watermark": {}}
+    req = {"channel_id": "P", "message_id": "gone", "title": "t"}
+    with with_api(fake_api):
+        db._result_thread_for(state, "req-F", req)
+    check("⑥ fallback seeds watermark to thread id", "FB-TH",
+          state["result_sweep_watermark"].get("FB-TH"))
+
+
 test_thread_fallback_message_gone()
 test_thread_fallback_no_duplicate_on_retry_within_gone()
 test_ack_posts_confirm_then_archives()
@@ -224,6 +383,15 @@ test_ack_non_thread_still_deletes_messages()
 test_normalize_matches_label()
 test_mark_answered_normalizes_and_flags()
 test_mark_answered_unmatched_keeps_raw()
+test_button_index_preserved_over_whitespace_collision()
+test_mark_answered_button_index_preserved()
+test_free_text_exact_label_before_whitespace()
+test_free_text_multi_space_exact_match()
+test_ack_confirm_post_failure_defers_archive()
+test_ack_confirm_ok_archive_fail_keeps_ack_confirmed()
+test_cached_thread_transient_failure_no_duplicate()
+test_cached_thread_404_creates_new()
+test_fallback_seeds_watermark()
 
 print("----")
 print(f"RESULT: pass={pass_n} fail={fail_n}")

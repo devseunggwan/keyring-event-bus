@@ -1147,7 +1147,15 @@ def _result_thread_for(state: dict, tid: str, req_msg: dict) -> str | None:
         code, ch = api("GET", f"/channels/{cached}")
         if code == 200 and isinstance(ch, dict):
             return cached
-        rthreads.pop(tid, None)
+        # 일시 오류(429·5xx·기타)에는 캐시를 **유지**하고 그 스레드를 계속 쓴다. 검증이
+        # 일시적으로 실패했다고 매핑을 지우면 같은 task 에 새 스레드가 또 만들어져
+        # (중복) 이후 결과·후속 라우팅이 엉킨다. 스레드가 **정말 없음(404/403)**이
+        # 확인될 때만 캐시를 비우고 새로 만든다.
+        if code in (403, 404):
+            rthreads.pop(tid, None)
+        else:
+            print(f"result thread cache GET {cached} -> {code} (transient, keep cached)", flush=True)
+            return cached
     msg_id = req_msg.get("message_id")
     has_msg = bool(msg_id) and msg_id not in ("0", 0)
     if not has_msg and not req_msg.get("channel_id"):
@@ -1194,8 +1202,11 @@ def _result_thread_for(state: dict, tid: str, req_msg: dict) -> str | None:
                     "auto_archive_duration": THREAD_ARCHIVE_DURATION})
     if code in (200, 201) and isinstance(th, dict) and th.get("id"):
         rthreads[tid] = th["id"]
-        # 메시지에 딸린 스레드가 아니므로 워터마크는 첫 스캔이 스스로 기준선을 잡게 둔다
-        # (_recent_thread_messages 의 wm 없음 경로 — 이미 올린 결과를 재수집하지 않는다).
+        # 워터마크를 생성 시점에 심는다. 스레드 id 는 생성 시점의 snowflake 이므로 이후
+        # 글은 모두 더 큰 id → 회수 대상이 된다. 첫 스윕이 '최신 메시지=기준선'으로 잡아
+        # 그 이전(첫 스윕 전 도착한) 사용자 후속 글을 영영 놓치는 일을 막는다.
+        wm = state.setdefault("result_sweep_watermark", {})
+        wm.setdefault(th["id"], str(th["id"]))
         save_state(state)
         print(f"result thread created (channel fallback) {tid} -> {th['id']}", flush=True)
         return th["id"]
@@ -1808,24 +1819,45 @@ def prune_result_msgs(state: dict) -> None:
         rms.pop(rid, None)
 
 
-def normalize_decision(meta: dict, raw: str) -> tuple[str, bool, int | None]:
+def normalize_decision(meta: dict, raw: str, index: int | None = None) -> tuple[str, bool, int | None]:
     """자유텍스트 답을 질문의 options label 과 대조해 정규화한다(순수).
 
-    버튼 경로(resolve_index)는 이미 label 을 그대로 넘기지만, 자유서술(모달·스레드 답)은
-    raw 가 decision 으로 직행했다. 여기서 label 과 (공백·대소문자 무시하고) 일치하면 그
-    label 로 정규화하고 matched=True, 아니면 raw 를 유지하되 matched=False 로 표시한다.
+    버튼 경로는 **명시적 index** 를 넘긴다 — 이때는 그 index 의 label 을 그대로 쓴다
+    (공백 제거 정규화로 다른 옵션에 잘못 매칭되는 일을 막는다. 예: ["A B","AB"] 에서
+    두 번째 버튼 → index 1 → "AB"). index 가 없으면(자유서술) 다음 순서로 맞춘다:
+      ① 모든 라벨과 **정확 일치**(원문 그대로)
+      ② 그다음 공백·대소문자 무시 매칭
+    일치하면 그 label 로 정규화하고 matched=True, 아니면 raw 유지 + matched=False.
     반환: (decision, matched, matched_index)
     """
+    opts = meta.get("options") or []
+    # 버튼 답: 명시적 index 우선 — 그 옵션 label 을 그대로 보존한다.
+    if index is not None:
+        if 0 <= index < len(opts):
+            o = opts[index]
+            label = (o.get("label") if isinstance(o, dict) else str(o)) or ""
+            label = label.strip()
+            if label:
+                return label, True, index
+        return (raw or "").strip(), False, None
+
     text = (raw or "").strip()
 
+    def label_of(o) -> str:
+        return ((o.get("label") if isinstance(o, dict) else str(o)) or "").strip()
+
+    # ① 정확 일치(원문 그대로) 먼저 — "AB" 가 "A B" 에 먼저 매칭되지 않게.
+    for i, o in enumerate(opts):
+        label = label_of(o)
+        if label and text == label:
+            return label, True, i
+    # ② 공백·대소문자 무시 매칭.
     def canon(s: str) -> str:
         return re.sub(r"\s+", "", s or "").lower()
 
-    opts = meta.get("options") or []
     for i, o in enumerate(opts):
-        label = (o.get("label") if isinstance(o, dict) else str(o)) or ""
-        label = label.strip()
-        if label and (text == label or canon(text) == canon(label)):
+        label = label_of(o)
+        if label and canon(text) == canon(label):
             return label, True, i
     # 'label: note' 형태(option_labels)로 붙여 쓴 경우도 label 로 되돌린다.
     for i, lab in enumerate(option_labels(opts)):
@@ -1834,12 +1866,13 @@ def normalize_decision(meta: dict, raw: str) -> tuple[str, bool, int | None]:
     return text, False, None
 
 
-def mark_answered(rid: str, decision: str, note: str, state: dict) -> tuple[str, bool, int | None]:
+def mark_answered(rid: str, decision: str, note: str, state: dict,
+                  index: int | None = None) -> tuple[str, bool, int | None]:
     meta = state["questions"].get(rid)
     if not meta or meta.get("answered"):
         return (decision, False, None)
-    # 자유서술 답도 options label 로 정규화한다(버튼 경로와 같은 결과). 불일치면 raw 유지 + matched:false.
-    decision, matched, matched_idx = normalize_decision(meta, decision)
+    # 버튼 답은 index 를 그대로 보존, 자유서술 답만 label 로 정규화한다(버튼 경로와 같은 결과).
+    decision, matched, matched_idx = normalize_decision(meta, decision, index=index)
     meta["decision"] = decision
     meta["decision_matched"] = matched
     if matched_idx is not None:
@@ -2255,13 +2288,28 @@ def ack_result_message(state: dict, cid: str, imsg: dict | None = None) -> None:
     if rm:
         if rm.get("thread_id"):
             tid = rm["thread_id"]
-            api("POST", f"/channels/{tid}/messages",
-                {"content": "✅ 반영했습니다. 이 스레드는 접어 둘게요 "
-                            "(지우지 않아 언제든 다시 펼쳐 볼 수 있어요).",
-                 "allowed_mentions": {"parse": []}})
-            archive_thread(state, tid)
-            print(f"result ack archive thread {tid} done (kept, not deleted)", flush=True)
-            state.get("result_msgs", {}).pop(cid, None)
+            # 확인 글을 먼저 게시하되, 게시가 **실패**(429/5xx 등)하면 아카이브하지 않고
+            # 추적을 유지한다 — 사용자가 '반영했습니다'를 못 봤는데 접히면 재시도도 안 된다.
+            # 이미 확인 글이 올라간 뒤 아카이브만 실패한 경우(ack_confirmed)엔 다시 올리지 않는다.
+            if not rm.get("ack_confirmed"):
+                pcode, _ = api("POST", f"/channels/{tid}/messages",
+                               {"content": "✅ 반영했습니다. 이 스레드는 접어 둘게요 "
+                                           "(지우지 않아 언제든 다시 펼쳐 볼 수 있어요).",
+                                "allowed_mentions": {"parse": []}})
+                print(f"result ack confirm post {tid} -> {pcode}", flush=True)
+                if pcode not in (200, 201):
+                    print(f"result ack: confirm post failed {pcode}, keep tracking, defer archive", flush=True)
+                    save_state(state)
+                    return
+                rm["ack_confirmed"] = True
+                save_state(state)
+            if archive_thread(state, tid):
+                print(f"result ack archive thread {tid} done (kept, not deleted)", flush=True)
+                state.get("result_msgs", {}).pop(cid, None)
+            else:
+                # 확인 글은 이미 올라갔고 아카이브만 실패 → ack_confirmed 로 다음 클릭에서
+                # 중복 확인 글 없이 아카이브만 재시도한다.
+                print(f"result ack: archive failed for {tid}, keep tracking for retry", flush=True)
         else:
             # #8: 이어지는 조각을 먼저 지운다. 실패한 id 는 남겨 재시도 가능하게
             # 하고, 모두 지워진 뒤에야 버튼이 실린 첫 메시지를 지운다. 404 는 이미
@@ -2346,7 +2394,9 @@ class Bridge:
                 idx = int(parts[3]) if len(parts) > 3 else 0
                 decision = resolve_index(meta, idx)
                 api_interaction(iid, token, {"type": 6})
-                mark_answered(rid, decision, decision, self.state)
+                # 버튼 답은 명시적 index 를 그대로 보존한다(공백 정규화로 다른 옵션에
+                # 잘못 매칭되지 않게). resolve_index 가 이미 label 이지만 index 도 넘긴다.
+                mark_answered(rid, decision, decision, self.state, index=idx)
                 return
 
             if kind == "free":
@@ -2412,8 +2462,13 @@ class Bridge:
             return False
         # 봇의 폼/안내 메시지·리액션 등은 여기 오지 않는다(호출부에서 author.bot 제외).
         decision, matched, _idx = mark_answered(rid, text, text, self.state)
-        # 스레드에 짧은 확인 (정규화된 label 로, 원문과 다르면 원문도 함께)
-        shown = decision if matched or decision == text else f"{decision} (원문: {text[:120]})"
+        # 스레드에 짧은 확인: decision == text 면 라벨만, 아니면(정규화로 바뀌었거나
+        # 불일치면) 원문도 함께 보여 준다. matched 로 판단하지 않는다 — 라벨 정규화는
+        # matched=True 이면서 원문이 다른 경우("공개  산출물"→"공개 산출물")가 있다.
+        if decision == text:
+            shown = text
+        else:
+            shown = f"{decision} (원문: {text[:120]})"
         api("POST", f"/channels/{ch}/messages", {
             "content": f"전달했습니다 → **{shown[:200]}** (질문 #{meta.get('num')} 답으로 기록, 결과가 오면 이 스레드에 답장한 뒤 정리합니다.)",
             "allowed_mentions": {"parse": []},

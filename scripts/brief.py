@@ -180,7 +180,7 @@ def render_base(task: dict, dispatch_value: dict) -> str:
     result_cmd = (
         "scripts/router.sh publish-result "
         f"'{{\"task_id\":\"{task_id}\",\"status\":\"done\","
-        f"\"summary\":\"<한 줄>\",\"chat_id\":\"{chat_id}\"}}'"
+        f"\"summary\":\"<한 줄>\",\"chat_id\":\"{chat_id}\",\"decisions\":[]}}'"
     )
     parts.append("- 결과를 버스에 발행한다:")
     parts.append("")
@@ -188,8 +188,10 @@ def render_base(task: dict, dispatch_value: dict) -> str:
     parts.append(result_cmd)
     parts.append("```")
     parts.append("")
-    parts.append("- 사용자가 정해야 할 일은 채팅으로 묻지 않고 디스코드 스레드로 올린다:")
-    parts.append("  `scripts/router.sh ask '<json>'`.")
+    parts.append("- 사용자가 정해야 할 일은 채팅으로 묻지 않고, 결과의 `decisions[]` 배열에 결정마다 하나씩 넣는다. 브리지가 결정마다 별도 디스코드 스레드를 만든다. `summary` 에 결정을 섞지 않는다.")
+    parts.append("  결정 요소 스키마: `{\"title\",\"why\",\"facts\":[],\"options\":[{\"label\",\"impact\"}],\"recommended\",\"recommended_reason\",\"if_no_decision\"}`.")
+    parts.append("  **모든 결정 질문에는 `options` 가 필수다.** options 없이 올리면 답이 자유 텍스트로 와 결정으로 소비되지 않는다. 자유 서술이 필요해도 options 를 넣고 마지막에 자유 입력을 허용한다.")
+    parts.append("  (레거시: `scripts/router.sh ask '<json>'` — 새 결정은 `decisions[]` 를 쓴다.)")
     return "\n".join(parts)
 
 
