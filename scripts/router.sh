@@ -66,7 +66,20 @@ case "$cmd" in
     _produce orchestration.decision_requests "${1:?json required}"
     ;;
   publish-result)
-    _produce orchestration.results "${1:?json required}"
+    # 멱등성 게이트: 같은 task_id 로 done 결과가 이미 발행됐으면 순수 중복을 건너뛴다.
+    # 상태가 바뀌는 재발행(done 이 아님, 또는 이전이 done 아님)은 통과시킨다.
+    # 게이트 오류는 결과를 막지 않는다(항상 발행 쪽으로 안전).
+    _res_json="${1:?json required}"
+    _grc=0
+    python3 "$ROOT/scripts/publish_result_guard.py" check "$_res_json" || _grc=$?
+    if [[ "$_grc" -eq 10 ]]; then
+      # 순수 중복(done → done) — 발행하지 않는다.
+      echo "publish-result: skipped (duplicate done for task_id)" >&2
+    else
+      # 허용(0) 또는 게이트 자체 오류 — 결과를 잃지 않도록 발행한다.
+      _produce orchestration.results "$_res_json"
+      python3 "$ROOT/scripts/publish_result_guard.py" commit "$_res_json" || true
+    fi
     ;;
   ask)
     # 에이전트가 결정 질문을 v2 필드로 채워 올린다. 사용법:

@@ -95,6 +95,9 @@ python3 tests/result_delivery_robustness_test.py || fail=1
 echo "== thread fallback + UX K/G (pure, no broker)"
 python3 tests/thread_fallback_and_ux_kg_test.py || fail=1
 
+echo "== publish-result idempotency guard (pure, no broker)"
+python3 tests/publish_result_idempotency_test.py || fail=1
+
 echo "== dispatch_watch e2e (skipped if broker down)"
 # Use the same broker for the health gate and the e2e test (#19).
 export RPK_BROKERS="${RPK_BROKERS:-127.0.0.1:9092}"
