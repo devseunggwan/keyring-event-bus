@@ -31,6 +31,11 @@ def _bus_root() -> str:
 
 
 ROOT = _bus_root()
+
+# 버스 시스템 값(라벨·세션·제목)은 영어 단일 출처(scripts/vocab.py)를 쓴다.
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import vocab  # noqa: E402
+
 STATE = os.path.join(ROOT, "state")
 OFFS = os.path.join(STATE, "dispatcher.triage.offsets.json")
 QUEUE = os.path.join(STATE, "dispatch.queue.jsonl")
@@ -167,12 +172,12 @@ def decision_requests(task: dict, lane: str, why: str) -> list[dict]:
             base = {
                 "request_id": f"{tid}-dp{i+1}",
                 "task_id": tid,
-                "title": (q.get("title") or f"{title} — 결정 {i+1}") + suffix,
+                "title": (q.get("title") or vocab.TITLE_DECISION_N.format(title=title, i=i+1)) + suffix,
                 "body": q.get("body") or q.get("question") or why,
                 "options": q.get("options") or [],
                 "recommended": q.get("recommended"),
                 "link": q.get("link"),
-                "session": f"작업 {tid}",
+                "session": f"{vocab.SESSION_PREFIX_TASK}{tid}",
                 "why": q.get("why"), "facts": q.get("facts"),
                 "recommended_reason": q.get("recommended_reason"),
                 "if_no_decision": q.get("if_no_decision"),
@@ -185,13 +190,13 @@ def decision_requests(task: dict, lane: str, why: str) -> list[dict]:
     base = {
         "request_id": f"{tid}-approve",
         "task_id": tid,
-        "title": f"{title} — 진행할까요?",
+        "title": vocab.TITLE_DECISION_APPROVAL.format(title=title),
         "body": why,
-        "options": [{"label": "진행", "note": "맡긴 대로 실행"},
-                    {"label": "보류", "note": "지금은 하지 않음"},
-                    {"label": "취소", "note": "이 작업을 끝냄"}],
-        "recommended": "진행",
-        "session": f"작업 {tid}",
+        "options": [{"label": vocab.DECISION_APPROVE, "note": vocab.NOTE_APPROVE},
+                    {"label": vocab.DECISION_HOLD, "note": vocab.NOTE_HOLD},
+                    {"label": vocab.DECISION_CANCEL, "note": vocab.NOTE_CANCEL}],
+        "recommended": vocab.DECISION_APPROVE,
+        "session": f"{vocab.SESSION_PREFIX_TASK}{tid}",
     }
     return [_v2_extra(base)]
 

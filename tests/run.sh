@@ -33,6 +33,9 @@ python3 tests/chat_reaper_test.py || fail=1
 echo "== status_vocab shared vocabulary (pure, no broker)"
 python3 tests/status_vocab_test.py || fail=1
 
+echo "== vocab system values English + display Korean (pure, no broker)"
+python3 tests/vocab_test.py || fail=1
+
 echo "== triage lane judgement (pure, no broker)"
 python3 tests/triage_lane_test.py || fail=1
 

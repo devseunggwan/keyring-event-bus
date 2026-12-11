@@ -210,14 +210,17 @@ def next_action(meta: dict, now: float, thread_alive: bool | None = None) -> dic
 
 
 def apply_label(applied: str, meta: dict) -> str:
-    """자동 적용 시 decisions 토픽에 실을 결정 문구."""
+    """자동 적용 시 decisions 토픽에 실을 결정 문구(영어 시스템 값).
+
+    화면 표시는 브리지가 vocab.display_auto_decision() 으로 한글로 되돌린다.
+    """
     ctx = meta.get("context") or {}
     if applied == "proceed":
         rec = ctx.get("recommended")
-        return f"권장안으로 진행: {rec}" if rec else "권장안으로 진행"
+        return f"proceed with recommended: {rec}" if rec else "proceed with recommended"
     if applied == "abort":
-        return "취소"
-    return "보류(사용자 결정 대기)"
+        return "cancel"
+    return "hold (awaiting user decision)"
 
 
 def reminder_text(n: int) -> str:

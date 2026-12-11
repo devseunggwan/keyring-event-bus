@@ -34,6 +34,12 @@ _spec = _ilu.spec_from_file_location(
 dl = _ilu.module_from_spec(_spec)
 _spec.loader.exec_module(dl)
 
+# 버스 시스템 값(영어) ↔ 화면 표시(한글) 매핑의 단일 출처.
+_vspec = _ilu.spec_from_file_location(
+    "vocab", str(Path(__file__).resolve().parent / "vocab.py"))
+vocab = _ilu.module_from_spec(_vspec)
+_vspec.loader.exec_module(vocab)
+
 def _bus_root() -> str:
     """Harness root: KEYRING_BUS_ROOT if set, else the checkout this file lives in."""
     env = os.environ.get("KEYRING_BUS_ROOT")
@@ -482,12 +488,24 @@ def ensure_channel(state: dict) -> str | None:
 # ---------------------------------------------------------------- rendering
 
 def option_labels(opts: list) -> list[str]:
+    """디스코드 버튼·본문에 보일 **표시용** 라벨(한글). payload 의 영어 code 를 한글로 되돌린다."""
     out = []
     for o in opts:
         if isinstance(o, dict):
-            label = o.get("label") or ""
-            note = o.get("note")
+            label = vocab.display_label(o.get("label") or "")
+            note = vocab.display_note(o.get("note"))
             out.append(f"{label}" + (f": {note}" if note else ""))
+        else:
+            out.append(str(o))
+    return out
+
+
+def option_codes(opts: list) -> list[str]:
+    """payload 그대로의 라벨(버스에 실을 값, 영어 code). 버튼 답을 decisions 토픽에 실을 때 쓴다."""
+    out = []
+    for o in opts:
+        if isinstance(o, dict):
+            out.append((o.get("label") or "").strip())
         else:
             out.append(str(o))
     return out
@@ -498,8 +516,8 @@ def option_lines(opts: list) -> list[str]:
     out = []
     for o in opts:
         if isinstance(o, dict):
-            lab = (o.get("label") or "").strip()
-            imp = o.get("impact") or o.get("note")
+            lab = vocab.display_label((o.get("label") or "").strip())
+            imp = vocab.display_note(o.get("impact") or o.get("note"))
             out.append(f"{lab} — {imp}" if imp else lab)
         else:
             out.append(str(o))
@@ -611,10 +629,10 @@ def build_message(req: dict, num: int) -> tuple[str, list, str]:
         v = (v or "").strip()
         return v if len(v) <= n else v[:n - 1] + "…"
 
-    title = _s(req.get("title") or "결정 질문", 160)
+    title = _s(vocab.display_title(req.get("title")) or "결정 질문", 160)
     opts = req.get("options") or []
     labels = option_labels(opts)
-    rec = req.get("recommended")
+    rec = vocab.display_label(req.get("recommended"))
 
     lines = [f"<@{USER_ID}> 질문 #{num}", f"**{title}**", ""]
     used = len("\n".join(lines))
@@ -658,7 +676,7 @@ def build_message(req: dict, num: int) -> tuple[str, list, str]:
     if link:
         add(f"참고 링크: {link}", 120)
     # 절대 자르지 않는 꼬리
-    sess = _s(req.get("session") or req.get("task_id") or "키링 오케스트레이터", 80)
+    sess = _s(vocab.display_session(req.get("session")) or req.get("task_id") or "키링 오케스트레이터", 80)
     lines.append(f"묻는 세션: {sess}")
     lines.append("아래 버튼으로 고르거나 **직접 입력**을 눌러 답해 주세요.")
     content = "\n".join(lines)[:TOTAL]
@@ -681,8 +699,9 @@ def build_message(req: dict, num: int) -> tuple[str, list, str]:
 
 
 def answered_content(meta: dict, decision: str) -> str:
-    head = f"✅ **{meta.get('title')}** (질문 #{meta.get('num')})"
-    return f"{head}\n답: **{decision[:1500]}**\n전달했습니다. 이 메시지는 곧 사라집니다."
+    head = f"✅ **{vocab.display_title(meta.get('title'))}** (질문 #{meta.get('num')})"
+    shown = vocab.display_label(vocab.display_auto_decision(decision))
+    return f"{head}\n답: **{shown[:1500]}**\n전달했습니다. 이 메시지는 곧 사라집니다."
 
 
 # ---------------------------------------------------------------- posting
@@ -1198,7 +1217,7 @@ def _build_result_fields(res: dict, meta: dict, is_suffix: bool,
     """
     fields: list[dict] = []
     if is_suffix:
-        parent_title = _clean_thread_name(meta.get("title") or "", EMBED_FIELD_VALUE_LIMIT)
+        parent_title = _clean_thread_name(vocab.display_title(meta.get("title")) or "", EMBED_FIELD_VALUE_LIMIT)
         if parent_title:
             fields.append({"name": "이어받은 작업", "value": parent_title,
                            "inline": False})
@@ -1692,7 +1711,7 @@ def _reply_result_sync(state: dict) -> None:
 
         # 제목 = 아이콘 + '결과가 무엇인지'(요청 문장이 아니라). 요청 제목은 '요청' 필드로
         # 내려 맥락만 남긴다. 후속이면 부모 제목을 필드로.
-        req_title = (meta.get("title") or "").strip()
+        req_title = vocab.display_title((meta.get("title") or "").strip())
         task_title = _task_title_from_queue(matched_key)
         res_title = res.get("title") if isinstance(res.get("title"), str) else None
         title = _result_embed_title(tid, req_title, task_title, status_key,
@@ -2119,6 +2138,8 @@ def mark_answered(rid: str, decision: str, note: str, state: dict,
         return (decision, False, None)
     # 버튼 답은 index 를 그대로 보존, 자유서술 답만 label 로 정규화한다(버튼 경로와 같은 결과).
     decision, matched, matched_idx = normalize_decision(meta, decision, index=index)
+    # 표시용 라벨(한글)을 버스 값(영어 code)으로 정규화한다. 매핑에 없는 값(사용자 원문)은 그대로 둔다.
+    decision = vocab.normalize_decision(decision)
     meta["decision"] = decision
     meta["decision_matched"] = matched
     if matched_idx is not None:
@@ -2283,7 +2304,7 @@ def process_decision_lifecycle(state: dict, now: float | None = None) -> int:
                     "context": meta.get("context") or {},
                 })
                 api("PATCH", f"/channels/{meta['channel_id']}/messages/{meta['message_id']}",
-                    {"content": f"⏰ 마감이 지나 **{decision}** 으로 처리했습니다. "
+                    {"content": f"⏰ 마감이 지나 **{vocab.display_auto_decision(decision)}** 으로 처리했습니다. "
                                 f"(질문 #{meta.get('num')})", "components": []})
                 tid = meta.get("thread_id")
                 if tid:
@@ -2539,10 +2560,11 @@ def sweep_orphan_threads(state: dict, ch: str, force: bool = False) -> None:
 
 
 def resolve_index(meta: dict, idx: int) -> str:
-    labels = option_labels(meta.get("options") or [])
-    if 0 <= idx < len(labels):
-        return labels[idx]
-    return f"선택지 {idx + 1}"
+    """버튼 답을 decisions 토픽에 실을 **영어 code**(payload 라벨)로 돌려준다."""
+    codes = option_codes(meta.get("options") or [])
+    if 0 <= idx < len(codes):
+        return codes[idx]
+    return f"option {idx + 1}"
 
 
 def ack_result_message(state: dict, cid: str, imsg: dict | None = None) -> None:

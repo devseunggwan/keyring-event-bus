@@ -25,6 +25,11 @@ spec = importlib.util.spec_from_file_location(
 dl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(dl)
 
+_vspec = importlib.util.spec_from_file_location(
+    "vocab", os.path.join(ROOT, "scripts", "vocab.py"))
+db_vocab = importlib.util.module_from_spec(_vspec)
+_vspec.loader.exec_module(db_vocab)
+
 fails = 0
 
 
@@ -103,7 +108,9 @@ m["lifecycle"] = {"reminders_sent": 3, "last_reminder_at": dl_ts,
 act = dl.next_action(m, dl_ts + dl.FINAL_GRACE_SECS + 1, thread_alive=True)
 check("3a 안전 기본값 proceed", (act["action"], act["apply"], act["auto"]),
       ("finalize", "proceed", True))
-check("3b apply_label 권장안", dl.apply_label("proceed", m), "권장안으로 진행: B안")
+check("3b apply_label 권장안(버스 값 영어)", dl.apply_label("proceed", m), "proceed with recommended: B안")
+check("3b-2 apply_label 화면 표시(한글)",
+      db_vocab.display_auto_decision(dl.apply_label("proceed", m)), "권장안으로 진행: B안")
 
 # 4) 되돌리기 어려운 결정은 hold 로만 -----------------------------------------
 m = meta(deadline="2027-01-01 18:00", if_no="proceed",
