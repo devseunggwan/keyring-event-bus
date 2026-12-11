@@ -71,21 +71,42 @@ def ok(name, cond, detail=""):
 
 
 # ---- A. 제목 ----
-check("A 원문 제목 사용",
-      "✅ 새 공고 발굴 — 재무 지속성 반영",
-      db._result_embed_title("req-1579", "새 공고 발굴 — 재무 지속성 반영", "무시", "done"))
-check("A 원문 없으면 task 제목",
+# 결과 제목은 '결과가 무엇인지'를 말한다. 요청 제목(사용자가 시킨 문장)은 제목이 아니라
+# 본문 '요청' 필드로 내려 맥락만 남긴다(2026-12-11 실측 지적).
+# 1) 결과 payload 의 title 이 있으면 그것을 쓴다.
+check("A 결과 title 우선",
+      "✅ 일반 요청 결과를 부모 채널로",
+      db._result_embed_title("req-1579", "이거 고쳐줘", "무시", "done",
+                             result_title="일반 요청 결과를 부모 채널로",
+                             summary="다 고쳤습니다."))
+# 2) 결과 title 이 없으면 summary 첫 줄(60자 이내)을 쓴다.
+check("A summary 첫 줄을 제목으로",
+      "✅ PR 28 리뷰 4건 대응 완료.",
+      db._result_embed_title("req-1579", "이거 고쳐줘", "무시", "done",
+                             result_title=None,
+                             summary="PR #28 리뷰 4건 대응 완료.\n새 head 5caa170."))
+# 3) 결과 title·summary 둘 다 없으면 task 제목.
+check("A 결과·summary 없으면 task 제목",
       "✅ 디스코드 포맷 개선",
-      db._result_embed_title("req-1579", "", "디스코드 포맷 개선", "done"))
-check("A 둘 다 없으면 폴백",
+      db._result_embed_title("req-1579", "요청", "디스코드 포맷 개선", "done"))
+# 4) 전부 없으면 폴백.
+check("A 전부 없으면 폴백",
       "✅ 요청 처리 결과",
       db._result_embed_title("req-1579", None, None, "done"))
+# 5) 요청 제목은 제목 후보에서 제외 — 결과 정보가 없고 요청만 있으면 폴백(요청 문장이 제목이 되지 않음).
+check("A 요청 제목만 있으면 제목 아님(폴백)",
+      "✅ 요청 처리 결과",
+      db._result_embed_title("req-1579", "결과는 발행되었는데 나한테 디스코드로 보고는 안되었네", None, "done"))
 # task_id 그 자체인 후보는 제목이 아니다
 check("A 후보==tid → 폴백",
       "✅ 요청 처리 결과",
       db._result_embed_title("req-1579", "req-1579", "req-1579", "done"))
 ok("A 제목에 task_id 미노출",
    "req-1579" not in db._result_embed_title("req-1579", "제목", None, "done"))
+# summary 제목은 60자에서 잘린다.
+long_sum = "가" * 200
+_t = db._result_embed_title("req-x", None, None, "done", summary=long_sum)
+ok("A summary 제목 60자 제한", len(_t) <= db.RESULT_TITLE_SUMMARY_LIMIT + 2, len(_t))
 
 # ---- B. 색/아이콘 ----
 check("B done 아이콘", "✅", db._status_icon(db._result_status_key("done")))

@@ -57,10 +57,14 @@ PROXY = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or None
 KST = timezone(timedelta(hours=9))
 DELETE_AFTER_SECS = 90
 THREAD_CLEANUP_SECS = 300   # 답 반영(또는 결과 답장) 후 스레드 정리까지 유예 (5분)
+THREAD_ARCHIVE_DURATION = 10080  # 스레드 아카이브 유지(7일) — 삭제 대신 접기만
 THREAD_RESULT_HOLD_MAX_SECS = 1800   # 답한 뒤 결과 답장을 기다리는 최대 보관(30분). 넘으면 그냥 정리.
 CHANNEL_SWEEP_INTERVAL = 1800   # q-keyring 채널 주기 청소 간격 (30분)
 CHANNEL_KEEP_SECS = 86400       # 봇 메시지 보존 기간 (24시간)
 SWEEP_MAX_DELETE = 50           # 한 번 청소에서 지울 최대 개수 (레이트리밋 방지)
+PARENT_SWEEP_MAX_PAGES = 10     # 부모 채널 복구 스캔 한 폴당 최대 페이지(레이트리밋 방지)
+PARENT_SWEEP_PAGE_LIMIT = 20    # 부모 채널 복구 스캔 페이지당 메시지 수
+PARENT_SWEEP_MAX_RETRY = 5       # 발행 실패 메시지 재시도 상한(영구 실패가 스캔을 막지 않게)
 
 # ---- 결정 질문 맥락 라벨 (요청 본문에서 뽑아 v2 필드로 싣는다)
 CONTEXT_LABELS = {
@@ -752,14 +756,33 @@ def _status_color(key: str) -> int:
     return STATUS_COLORS.get(key, 0x95A5A6)  # 모르는 상태는 회색
 
 
+RESULT_TITLE_SUMMARY_LIMIT = 60  # summary 에서 뽑는 결과 제목 최대 길이
+
+
 def _result_embed_title(tid: str, req_title: str | None,
-                        task_title: str | None, status_key: str) -> str:
-    """결과 embed 제목 = 아이콘 + 요청 주제. task_id 는 절대 넣지 않는다(순수)."""
+                        task_title: str | None, status_key: str,
+                        result_title: str | None = None,
+                        summary: str | None = None) -> str:
+    """결과 embed 제목 = 아이콘 + **결과가 무엇인지**. task_id 는 절대 넣지 않는다(순수).
+
+    결과 제목은 '무엇을 했는지'를 말해야 한다. 예전엔 요청 제목(사용자가 시킨 문장)을
+    그대로 제목으로 써서, 나중에 채널을 보면 무슨 결과인지 알 수 없고 사용자 말이 반복된
+    것처럼 보였다(2026-12-11 실측: 승관님 "도대체 왜 디스코드로 응답을 안보내냐"). 그래서
+    요청 제목은 제목 후보에서 **뺀다**(본문 '요청' 필드로 내려 맥락만 남긴다).
+
+    우선순위: 결과 payload 의 title → summary 첫 문장(60자 이내) → task_title → 폴백.
+    """
     icon = _status_icon(status_key)
-    for raw in (req_title, task_title):
-        name = _clean_thread_name(raw or "", EMBED_TITLE_LIMIT - 3)
-        if name and name != tid:
-            return f"{icon} {name}"[:EMBED_TITLE_LIMIT]
+    name = ""
+    if isinstance(result_title, str) and result_title.strip():
+        name = _clean_thread_name(result_title, EMBED_TITLE_LIMIT - 3)
+    if not name and isinstance(summary, str) and summary.strip():
+        first = summary.strip().splitlines()[0].strip()
+        name = _clean_thread_name(first, RESULT_TITLE_SUMMARY_LIMIT)
+    if not name:
+        name = _clean_thread_name(task_title or "", EMBED_TITLE_LIMIT - 3)
+    if name and name != tid:
+        return f"{icon} {name}"[:EMBED_TITLE_LIMIT]
     return f"{icon} 요청 처리 결과"
 
 
@@ -1038,11 +1061,15 @@ def _chunk_field_value(value: str, limit: int) -> list[str]:
     return out
 
 
-def _build_result_fields(res: dict, meta: dict, is_suffix: bool) -> list[dict]:
+def _build_result_fields(res: dict, meta: dict, is_suffix: bool,
+                         req_title: str | None = None) -> list[dict]:
     """결과에서 구조화 필드를 뽑는다(순수). 본문에 task_id 를 넣지 않기 위한 자리.
 
     다음 행동이 필드 한도(1024자)를 넘으면 **끝을 버리지 않고** 이어지는 필드
     ("다음 행동 (2)", …)로 나눈다. 짧은 값은 한 필드 그대로.
+
+    요청 제목은 결과 제목에서 빠졌으므로 **'요청' 필드로 내려** 맥락만 남긴다(후속은
+    '이어받은 작업' 필드). 결과 제목이 '무엇을 했는지'를 말하게 하기 위함이다.
     """
     fields: list[dict] = []
     if is_suffix:
@@ -1050,6 +1077,10 @@ def _build_result_fields(res: dict, meta: dict, is_suffix: bool) -> list[dict]:
         if parent_title:
             fields.append({"name": "이어받은 작업", "value": parent_title,
                            "inline": False})
+    else:
+        rt = _clean_thread_name(req_title or "", EMBED_FIELD_VALUE_LIMIT)
+        if rt:
+            fields.append({"name": "요청", "value": rt, "inline": False})
     nxt = res.get("next_action") or res.get("next") or ""
     if not isinstance(nxt, str):
         try:
@@ -1075,21 +1106,39 @@ def _result_plaintext_fallback(tid: str, status: str, summary: str,
     return f"{header}\n{(summary or '')[:1700]}\n\n확인하셨으면 아래 **확인** 버튼을 눌러 이 결과 메시지를 정리하세요.".strip()
 
 
+def archive_thread(state: dict, tid: str) -> bool:
+    """스레드를 **삭제하지 않고 아카이브(접기)만** 한다. 승관님이 나중에 열어볼 수 있어야 한다.
+
+    승관님 2026-12-11 지시: "응답은 스레드로 확인할 수 있게". 문제는 스레드가 5분 뒤
+    DELETE 되던 것이었지 스레드 자체가 아니었다. 결과·결정 스레드는 지우지 않고 접기만 한다.
+    """
+    code, _ = api("PATCH", f"/channels/{tid}",
+                  {"archived": True, "auto_archive_duration": THREAD_ARCHIVE_DURATION})
+    print(f"archive thread {tid} -> {code}", flush=True)
+    return code in (200, 204)
+
+
+def _ensure_thread_open(tid: str) -> None:
+    """아카이브된 스레드에 게시하기 전에 연다(공개 스레드는 새 글에서 자동 unarchive 되지만
+    명시적으로 연다). 실패해도 게시를 막지 않는다(자동 unarchive 에 맡긴다)."""
+    code, _ = api("PATCH", f"/channels/{tid}", {"archived": False})
+    print(f"open thread {tid} -> {code}", flush=True)
+
+
 def _result_thread_for(state: dict, tid: str, req_msg: dict) -> str | None:
-    """원 요청 메시지에 결과 스레드를 확보한다. 이미 있으면 그 id 를, 없으면 만든다."""
+    """원 요청 메시지에 결과 스레드를 확보한다. 이미 있으면 그 id 를, 없으면 만든다.
+
+    결과는 이 스레드에 넣는다(부모 채널엔 포인터만). 스레드는 지우지 않고 아카이브한다.
+    """
     rthreads = state.setdefault("result_threads", {})
     cached = rthreads.get(tid)
     if cached:
-        # 살아있는지 확인
         code, ch = api("GET", f"/channels/{cached}")
         if code == 200 and isinstance(ch, dict):
             return cached
         rthreads.pop(tid, None)
     if not req_msg.get("message_id") or req_msg["message_id"] in ("0", 0):
         return None
-    # 스레드 이름 = 요청 주제(task_id 가 아니라). 후보를 앞에서부터 시도해 되면 멈춘다.
-    # ① 요청 메타의 title(원문 첫 줄 — _ingest 가 등록) ② 디스코드 원 메시지 본문
-    # ③ dispatch.queue.jsonl 의 task title ④ `결과 {tid}` 폴백.
     req_title = (req_msg.get("title") or "").strip()
     if not req_title:
         code, m = api("GET",
@@ -1102,14 +1151,9 @@ def _result_thread_for(state: dict, tid: str, req_msg: dict) -> str | None:
     name = _result_thread_name(tid, req_title, task_title)
     code, th = api("POST",
                    f"/channels/{req_msg['channel_id']}/messages/{req_msg['message_id']}/threads",
-                   {"name": name, "auto_archive_duration": 10080})
+                   {"name": name, "auto_archive_duration": THREAD_ARCHIVE_DURATION})
     if code in (200, 201) and isinstance(th, dict) and th.get("id"):
         rthreads[tid] = th["id"]
-        # 2차리뷰 Major2: 새 스레드는 **생성 시점(시작 메시지)** 을 복구 경계로 삼는다. 메시지로
-        # 만든 스레드의 시작 메시지 id 는 req_msg["message_id"] 이고, 그것을 워터마크로 두면 첫
-        # sweep 이 시작 메시지에서 멈춰 그 뒤에 도착한 사용자 후속 글을 빠짐없이 ingest 한다
-        # (후속 글이 '최신 기준선'으로 흡수돼 스킵되는 일 방지). 시작 메시지(사용자 원 요청)는
-        # 후속으로 재발행하지 않는다. 레거시 스레드(워터마크 없음)는 첫 스캔 기준선 로직을 쓴다.
         wm = state.setdefault("result_sweep_watermark", {})
         wm.setdefault(th["id"], str(req_msg["message_id"]))
         save_state(state)
@@ -1117,6 +1161,48 @@ def _result_thread_for(state: dict, tid: str, req_msg: dict) -> str | None:
         return th["id"]
     print(f"result thread create failed {code} {th}", flush=True)
     return None
+
+
+def _post_pointer(state: dict, parent_ch: str, tid: str, thread_id: str,
+                  status_key: str, title: str) -> None:
+    """부모 채널에 '결과 → 스레드' 포인터 한 줄을 남긴다(스레드 링크 포함)."""
+    if not parent_ch or parent_ch == thread_id:
+        return
+    icon = _status_icon(status_key)
+    content = f"{icon} 결과 → <#{thread_id}>"
+    if title:
+        content += f" · {title}"[:1900]
+    code, _ = api("POST", f"/channels/{parent_ch}/messages",
+                  {"content": content[:1900], "allowed_mentions": {"parse": []}})
+    print(f"pointer {tid} -> {code} (parent {parent_ch}, thread {thread_id})", flush=True)
+
+
+def _emit_result_decisions(state: dict, tid: str, res: dict) -> None:
+    """결과 payload 에 결정이 있으면 각각 decision_requests 토픽으로 올린다(별도 스레드).
+
+    브리지의 _post_new_questions 가 이 토픽을 소비해 질문 스레드를 만든다 — 즉 'router.sh ask'
+    와 같은 경로다. 부모 채널 요약에 섞지 않고 결정마다 스레드를 따로 만든다.
+    """
+    decs = res.get("decisions")
+    if not isinstance(decs, list) or not decs:
+        return
+    emitted = state.setdefault("result_decisions_emitted", [])
+    for i, d in enumerate(decs):
+        if not isinstance(d, dict):
+            continue
+        rid = f"{tid}-dec{i}"
+        if rid in emitted:
+            continue
+        payload = dict(d)
+        payload.setdefault("request_id", rid)
+        payload.setdefault("task_id", tid)
+        if res.get("session") and not payload.get("session"):
+            payload["session"] = res.get("session")
+        if produce(REQ_TOPIC, payload):
+            emitted.append(rid)
+            state["result_decisions_emitted"] = emitted[-500:]
+            save_state(state)
+            print(f"result decision emitted {rid}", flush=True)
 
 
 def _question_live(meta: dict, now=None) -> bool:
@@ -1275,30 +1361,20 @@ def _reply_result_sync(state: dict) -> None:
             {"type": 2, "style": 3, "label": "확인", "custom_id": button_cid},
         ]}]
 
-        # 대상 스레드 결정.
-        # (1) 살아있는 질문 스레드 → 그 스레드에 답장(결정 질문 결과의 정상 경로).
-        # (2) 일반 요청 → 원 요청 메시지에 결과 스레드 생성/재사용.
+        # 대상 스레드 결정. 결과는 **요청/작업별 스레드**에 넣고(승관님 2026-12-11 지시),
+        # 부모 채널엔 포인터 한 줄만 둔다. 스레드는 지우지 않고 아카이브한다.
+        #   (1) 일반 요청 → 원 요청 메시지에 결과 스레드 확보/재사용(_result_thread_for).
+        #   (2) 결정 질문 → 그 질문의 스레드(thread_id)에 결과를 답장.
+        parent_ch = state.get("channel_id")
         target_ch = None
         is_result_thread = False
         thread_q_meta = None  # 결과를 답장하는 대상이 '질문 스레드'일 때 그 메타
         if q_meta and q_meta.get("thread_id") and not q_meta.get("cleaned"):
-            due = q_meta.get("cleanup_due")
-            if due is not None and int(due) <= now:
-                # 정리 예정 시각이 지났다 → 곧 삭제된다. 404 를 피하려 답장하지 않고 로그만.
-                print(f"skip result reply {tid}: question thread {q_meta['thread_id']} "
-                      f"cleanup_due passed ({due} <= {now})", flush=True)
-                replied.append(key)
-                state["replied_results"] = replied[-500:]
-                offs[part] = nxt
-                save_state(state)
-                continue
-            # 결과(확인 버튼)는 **부모 채널**에 올린다. 질문 스레드는 답 후 THREAD_CLEANUP_SECS(5분)
-            # 뒤 통째로 삭제되므로, 그 안에 버튼을 두면 버튼이 스레드와 함께 사라져 누를 수 없다
-            # (실측: 승관님 "버튼을 눌려도 처리가 안 됩니다" — 결과가 질문 스레드 res:2:53 에
-            # 올라간 뒤 5분 뒤 스레드 삭제). 스레드 삭제 규칙은 그대로 두고, 결과 메시지만
-            # 버튼이 살아남는 부모 채널로 보낸다. thread_q_meta 는 유지해 cleanup_due 를 잡는다.
-            target_ch = state.get("channel_id") or q_meta.get("parent_id")
+            # 질문 스레드가 아직 살아있으면(아카이브 포함) 그 스레드에 결과를 답장한다.
+            target_ch = q_meta["thread_id"]
             thread_q_meta = q_meta
+            parent_ch = state.get("channel_id") or q_meta.get("parent_id")
+            _ensure_thread_open(target_ch)
         elif from_questions:
             # 결정 질문인데 스레드가 없다(정리됨/옛 기록) → 답장할 곳이 없다. 로그만.
             print(f"skip result reply {tid}: question {matched_key} has no live thread "
@@ -1309,38 +1385,33 @@ def _reply_result_sync(state: dict) -> None:
             save_state(state)
             continue
         if not target_ch and not from_questions:
+            # 일반 요청 → 원 요청 메시지에 결과 스레드 확보/재사용(지우지 않는다).
             target_ch = _result_thread_for(state, matched_key, meta)
             is_result_thread = bool(target_ch)
-        if not target_ch:
-            if thread_q_meta is not None:
-                # 질문 결과는 절대 질문 스레드로 되돌리지 않는다(5분 뒤 스레드째 삭제 →
-                # 버튼 소멸). 부모 채널도 못 찾았으면 그냥 스킵하고 로그만(다음 폴링 재시도).
-                print(f"skip result reply {tid}: no parent channel for question {matched_key} "
-                      f"(refuse to post button into disposable thread)", flush=True)
-                replied.append(key)
-                state["replied_results"] = replied[-500:]
-                offs[part] = nxt
-                save_state(state)
-                continue
-            # 일반 요청: 스레드 생성 불가(원 메시지 없음 등) → 원 요청 메시지 답장으로 폴백
-            target_ch = meta.get("channel_id")
             if not target_ch:
-                print(f"skip result reply {tid}: no target channel for {matched_key}", flush=True)
-                replied.append(key)
-                state["replied_results"] = replied[-500:]
-                offs[part] = nxt
-                save_state(state)
-                continue
+                # 스레드를 못 만들었다(원 메시지 없음 등) → 부모 채널로 폴백(포인터 없이 본문 게시).
+                target_ch = meta.get("channel_id") or state.get("channel_id")
+                is_result_thread = False
+        if not target_ch:
+            print(f"skip result reply {tid}: no target channel for {matched_key}", flush=True)
+            replied.append(key)
+            state["replied_results"] = replied[-500:]
+            offs[part] = nxt
+            save_state(state)
+            continue
         ref = None
         if not is_result_thread and not (q_meta and q_meta.get("thread_id") == target_ch):
             if meta.get("message_id"):
                 ref = {"message_id": meta["message_id"], "fail_if_not_exists": False}
 
-        # 제목 = 아이콘 + 요청 주제(task_id 노출 금지). 후속이면 부모 제목을 필드로.
+        # 제목 = 아이콘 + '결과가 무엇인지'(요청 문장이 아니라). 요청 제목은 '요청' 필드로
+        # 내려 맥락만 남긴다. 후속이면 부모 제목을 필드로.
         req_title = (meta.get("title") or "").strip()
         task_title = _task_title_from_queue(matched_key)
-        title = _result_embed_title(tid, req_title, task_title, status_key)
-        fields = _build_result_fields(res, meta, is_suffix)
+        res_title = res.get("title") if isinstance(res.get("title"), str) else None
+        title = _result_embed_title(tid, req_title, task_title, status_key,
+                                    result_title=res_title, summary=summary)
+        fields = _build_result_fields(res, meta, is_suffix, req_title=req_title)
 
         # embed 생성. 실패하면 기존 평문으로 폴백(원문 유실 방지).
         messages = None
@@ -1362,8 +1433,14 @@ def _reply_result_sync(state: dict) -> None:
                 # 확인 버튼은 조각을 다 올린 뒤 첫 메시지에 PATCH 로 붙인다(#2):
                 # 게시 도중 클릭이 와도 result_msgs 가 이미 완전한 묶음을 갖고 있다.
                 payload = {"embeds": embeds, "allowed_mentions": {"parse": []}}
-                if mi == 0 and ref:
-                    payload["message_reference"] = ref
+                if mi == 0:
+                    # embed 미리보기가 안 뜨는 클라이언트에서 빈 메시지처럼 보이지 않게,
+                    # 첫 메시지에 제목 한 줄을 content 폴백으로 둔다(embed 와 중복돼도
+                    # 본문은 채널에서 바로 읽히는 게 낫다). content 는 embed 6000자 예산과
+                    # 별개(메시지 2000자 한도)라 안전하다.
+                    payload["content"] = title[:1900] if title else ""
+                    if ref:
+                        payload["message_reference"] = ref
                 mcode, mmsg, rl = _post_with_retry(f"/channels/{target_ch}/messages", payload)
                 print(f"replied result {tid} -> {mcode} (thread {target_ch}, embed msg {mi})", flush=True)
                 if mcode not in (200, 201) or not isinstance(mmsg, dict) or not mmsg.get("id"):
@@ -1505,15 +1582,23 @@ def _reply_result_sync(state: dict) -> None:
                 continue
             replied.append(key)
             state["replied_results"] = replied[-500:]
-            # 질문 스레드에 결과를 답장했으면, 그제야 스레드 정리 시각을 잡는다(결과 답장 후 정리).
-            # 단 **답한 질문에만**. 미답변 질문에 cleanup_due 를 잡으면 cleanup_threads 가
-            # 답변 전엔 스킵하다가, 5분 뒤 도착한 후속 결과가 마감 경과로 버려지고 스레드는
-            # 답변 때까지 안 지워지는 상태가 된다. 미답변이면 손대지 않고, 답변 시 mark_answered
-            # 가 result_pending/hold_until 을 세우게 둔다.
+            # 결과 스레드(일반 요청)면 부모 채널에 포인터 한 줄을 남긴다.
+            if is_result_thread and parent_ch and parent_ch != target_ch:
+                _post_pointer(state, parent_ch, matched_key, target_ch, status_key, title)
+            # 결과 payload 에 결정이 있으면 각각 별도 스레드로 올린다(부모 요약에 섞지 않음).
+            try:
+                _emit_result_decisions(state, matched_key, res)
+            except Exception:
+                traceback.print_exc()
+            # 스레드는 **지우지 않는다**. 결과를 올린 직후엔 열어 두고, THREAD_CLEANUP_SECS
+            # 뒤 cleanup_threads 가 **아카이브(접기)** 한다(삭제 아님). 승관님이 나중에
+            # 열어볼 수 있어야 하므로 DELETE 는 쓰지 않는다.
             if thread_q_meta is not None and thread_q_meta.get("answered"):
-                thread_q_meta["cleanup_due"] = int(time.time()) + THREAD_CLEANUP_SECS
                 thread_q_meta["result_pending"] = False
                 thread_q_meta.pop("hold_until", None)
+                thread_q_meta["cleanup_due"] = int(time.time()) + THREAD_CLEANUP_SECS
+            # 결과 스레드는 바로 접지 않는다. 24h 스윕(sweep_channel)이 **아카이브**로 접는다
+            # (삭제 아님) — 승관님이 그때까지 열어볼 수 있게.
         offs[part] = nxt
         save_state(state)
 
@@ -1903,9 +1988,11 @@ def cleanup_threads(state: dict) -> None:
                 continue
         tid = meta.get("thread_id")
         if tid:
-            ok = delete_thread_and_anchor(state, tid, meta.get("parent_id")) == 0
+            # 스레드는 삭제하지 않고 아카이브(접기)만 한다 — 승관님이 나중에 열어볼 수 있게.
+            ok = archive_thread(state, tid)
             if ok:
                 meta["cleaned"] = True
+                meta["archived"] = True
                 meta.pop("cleanup_due", None)
                 meta.pop("result_pending", None)
                 meta.pop("hold_until", None)
@@ -2021,8 +2108,8 @@ def sweep_parent_channel(state: dict, bot_id: str | None, force: bool = False) -
             last_post = last_post_by_thread.get(th, 0)
             if last_post and now - last_post < CHANNEL_KEEP_SECS:
                 continue
-        delete_thread_and_anchor(state, th, ch)
-        print(f"result thread sweep {tid} ({th}) done", flush=True)
+        archive_thread(state, th)
+        print(f"result thread sweep {tid} ({th}) archived (kept)", flush=True)
         rthreads.pop(tid, None)
     state["result_threads"] = rthreads
     save_state(state)
@@ -2066,9 +2153,9 @@ def sweep_orphan_threads(state: dict, ch: str, force: bool = False) -> None:
             continue
         if not force and now - created_ms / 1000 < CHANNEL_KEEP_SECS:
             continue
-        delete_thread_and_anchor(state, tid, ch)
+        archive_thread(state, tid)
         removed += 1
-    print(f"orphan thread sweep: removed {removed}, skipped {skipped_other} other-system", flush=True)
+    print(f"orphan thread sweep: archived {removed}, skipped {skipped_other} other-system", flush=True)
 
 
 def resolve_index(meta: dict, idx: int) -> str:
@@ -2106,14 +2193,11 @@ class Bridge:
                     # ACK 실패 = 디스코드 UI 에 "상호작용 실패"가 뜬다. 원인 추적용 로그.
                     print(f"interaction ACK failed cid={cid} -> {acode}", flush=True)
                 if rm:
-                    # 결과 스레드면 스레드 자체를 삭제, 아니면 메시지만 삭제.
+                    # 결과 스레드면 **삭제하지 않고 아카이브**만 한다(승관님이 나중에 열어볼 수 있게).
+                    # 추적은 유지해 sweep 이 스레드를 지우지 않게 한다. 아니면 메시지만 삭제.
                     if rm.get("thread_id"):
-                        delete_thread_and_anchor(self.state, rm["thread_id"], rm.get("parent_id"))
-                        print(f"result ack delete thread {rm['thread_id']} done", flush=True)
-                        # result_threads 추적에서도 제거
-                        for t, th in list(self.state.get("result_threads", {}).items()):
-                            if th == rm["thread_id"]:
-                                self.state["result_threads"].pop(t, None)
+                        archive_thread(self.state, rm["thread_id"])
+                        print(f"result ack archive thread {rm['thread_id']} done (kept, not deleted)", flush=True)
                         self.state.get("result_msgs", {}).pop(cid, None)
                     else:
                         # #8: 이어지는 조각을 먼저 지운다. 실패한 id 는 남겨 재시도 가능하게
@@ -2499,25 +2583,159 @@ class Bridge:
         collected.reverse()  # 오래된 것부터 처리하도록(여기서 딱 한 번)
         return collected, complete
 
+    def _sweep_parent_channel(self, ch: str) -> None:
+        """부모 채널에서 게이트웨이가 놓친 사용자 요청을 회수한다(복구 스캔).
+
+        일반 요청 결과를 부모 채널로 직접 올리면서, 짧은 결과가 여럿 쌓이면 최신 창이
+        결과로 가득 차 게이트웨이가 놓친 요청이 가려진다(PR #28 리뷰 Major). 그래서
+        이전 복구 지점(watermark)까지 `before` 로 거꾸로 페이징해 회수하되, 진행 상태를
+        durable 하게 저장해 **중단·재개·중복 없이** 모든 메시지를 정확히 한 번씩 본다.
+
+        채널별 durable 상태(state 파일에 저장):
+          - parent_sweep_watermark[ch] : 이 id 이하(<=)는 처리 완료(커밋된 하한).
+          - parent_sweep_upper[ch]     : 진행 중 스캔의 상한(스캔 시작 시점 최신 id, 고정).
+          - parent_sweep_cursor[ch]    : 다음 페이지 `before`(내려갈 커서). 없으면 상한부터.
+          - parent_sweep_accepted[ch]  : 이번 스캔에서 발행(수락)한 id — 재읽기 시 중복 발행 방지.
+          - parent_sweep_failcount[ch] : id별 발행 실패 횟수 — 영구 실패가 스캔을 막지 않게.
+
+        워터마크는 스캔이 상한부터 하한(또는 채널 끝)까지 끝까지 읽고 발행이 모두 성공한
+        뒤에만 상한으로 전진한다. 중간에 페이지 상한/오류/발행 실패로 멈추면 커서·상한·
+        accepted 를 보존해 다음 폴에서 **멈춘 지점부터** 이어 간다.
+        """
+        wm = self.state.setdefault("parent_sweep_watermark", {}).get(ch)
+        upper = self.state.setdefault("parent_sweep_upper", {}).get(ch)
+        cursor = self.state.setdefault("parent_sweep_cursor", {}).get(ch)
+        acc_store = self.state.setdefault("parent_sweep_accepted", {})
+        fc_store = self.state.setdefault("parent_sweep_failcount", {})
+        acc = set(acc_store.get(ch) or [])
+        fc = dict(fc_store.get(ch) or {})
+
+        # 첫 스캔(워터마크 없음): 히스토리를 통째로 훑어 과거 글을 재발행하지 않도록
+        # 최신 메시지 1개로 기준선만 세운다. **빈 채널이면 "0" 센티넬**을 저장해, 이후 첫
+        # 요청이 들어와도 다음 폴이 그것을 기준선으로 삼아 스킵하지 않게 한다(리뷰 Minor 2).
+        if wm is None and upper is None:
+            tc, first = api("GET", f"/channels/{ch}/messages?limit=1")
+            if tc != 200 or not isinstance(first, list):
+                return  # 못 읽음 → 다음 폴 재시도
+            if first:
+                self.state["parent_sweep_watermark"][ch] = first[0].get("id")
+                save_state(self.state)
+                print(f"sweep channel {ch}: baseline watermark set to {first[0].get('id')} (no history ingest)", flush=True)
+            else:
+                self.state["parent_sweep_watermark"][ch] = "0"
+                save_state(self.state)
+                print(f"sweep channel {ch}: empty channel init marker set to 0 (first request recovered next poll)", flush=True)
+            return
+
+        # 스캔 시작: 상한을 지금 최신으로 **고정**한다(스캔 중 새로 오는 글은 다음 스캔 몫).
+        if upper is None:
+            tc, first = api("GET", f"/channels/{ch}/messages?limit=1")
+            if tc != 200 or not isinstance(first, list):
+                return
+            if not first:
+                return  # 채널 비었음 — 할 것 없음
+            upper = first[0].get("id")
+            self.state["parent_sweep_upper"][ch] = upper
+            cursor = None
+            acc = set()
+            fc = {}
+            save_state(self.state)
+
+        pages = 0
+        reached_wm = False
+        reached_end = False
+        page_before = cursor  # 이 페이지를 GET 할 때 쓴 before(재시도 시 여기로 되돌림)
+        while pages < PARENT_SWEEP_MAX_PAGES:
+            q = f"/channels/{ch}/messages?limit={PARENT_SWEEP_PAGE_LIMIT}"
+            if page_before:
+                q += f"&before={page_before}"
+            tc, msgs = api("GET", q)
+            if tc != 200 or not isinstance(msgs, list):
+                # 일시 오류: 커서 보존, 다음 폴에서 이어서(리뷰 Major 1 — 재개).
+                print(f"sweep channel {ch}: page GET failed {tc} — resume next poll", flush=True)
+                break
+            if not msgs:
+                reached_end = True
+                break
+            pages += 1
+            halted = False
+            for m in msgs:  # newest-first
+                mid = m.get("id")
+                if not mid:
+                    continue
+                if wm and _id_le(mid, wm):
+                    reached_wm = True  # 하한에 닿음 — 이전 갭 다 덮음
+                    break
+                if _id_le(upper, mid) and mid != upper:
+                    continue  # 상한보다 새 메시지 → 다음 스캔에서
+                a = m.get("author") or {}
+                if a.get("bot") or str(a.get("id")) != str(USER_ID):
+                    continue  # 봇 메시지(결과 등)는 요청이 아니다
+                text = (m.get("content") or "").strip()
+                if not text:
+                    continue
+                if mid in acc:
+                    continue  # 이번 스캔에서 이미 발행
+                try:
+                    ok = self._ingest(ch, mid, text)
+                except Exception:
+                    traceback.print_exc()
+                    ok = False
+                if ok or mid in (self.state.get("seen_messages") or []):
+                    acc.add(mid)
+                else:
+                    # 발행 실패: 이 페이지를 벗어나지 않게 커서를 되돌려 재시도(리뷰 Minor 3).
+                    fc[mid] = int(fc.get(mid, 0)) + 1
+                    if fc[mid] >= PARENT_SWEEP_MAX_RETRY:
+                        # 영구 실패로 보고 넘긴다(스캔이 영영 막히지 않게).
+                        print(f"sweep channel {ch}: message {mid} publish failed {fc[mid]}x — give up (skip)", flush=True)
+                        acc.add(mid)
+                    else:
+                        halted = True
+                        break
+            if reached_wm:
+                break
+            if halted:
+                # 같은 페이지를 다음 폴에서 다시 읽어 실패 건만 재시도(수락 건은 acc 로 스킵).
+                self.state["parent_sweep_cursor"][ch] = page_before
+                self.state["parent_sweep_accepted"][ch] = list(acc)
+                self.state["parent_sweep_failcount"][ch] = fc
+                save_state(self.state)
+                print(f"sweep channel {ch}: publish failed, halted — resume same page next poll", flush=True)
+                return
+            if len(msgs) < PARENT_SWEEP_PAGE_LIMIT:
+                reached_end = True
+                break
+            page_before = msgs[-1].get("id")  # 이 페이지 가장 오래된 것의 before 로 계속
+            self.state["parent_sweep_cursor"][ch] = page_before
+            self.state["parent_sweep_accepted"][ch] = list(acc)
+            self.state["parent_sweep_failcount"][ch] = fc
+            save_state(self.state)
+
+        if reached_wm or reached_end:
+            # 상한부터 하한(또는 채널 끝)까지 끝까지 읽고 발행도 모두 성공 → 상한으로 커밋.
+            self.state["parent_sweep_watermark"][ch] = upper
+            self.state["parent_sweep_upper"].pop(ch, None)
+            self.state["parent_sweep_cursor"].pop(ch, None)
+            self.state["parent_sweep_accepted"].pop(ch, None)
+            self.state["parent_sweep_failcount"].pop(ch, None)
+            save_state(self.state)
+            print(f"sweep channel {ch}: scan complete, watermark -> {upper}", flush=True)
+        else:
+            # 페이지 상한 도달(아직 하한 못 봄): 커서·accepted 보존, 다음 폴 이어서(리뷰 Major 1).
+            self.state["parent_sweep_cursor"][ch] = page_before
+            self.state["parent_sweep_accepted"][ch] = list(acc)
+            self.state["parent_sweep_failcount"][ch] = fc
+            save_state(self.state)
+            print(f"sweep channel {ch}: page cap reached, cursor={page_before} — resume next poll", flush=True)
+
     def sweep_channel(self) -> None:
         """게이트웨이가 놓친 메시지를 REST 로 주워온다(백업 입구)."""
         ch = self.state.get("channel_id")
         if not ch:
             return
-        # 1) 부모 채널: 사용자 글 → 새 요청
-        code, msgs = api("GET", f"/channels/{ch}/messages?limit=20")
-        if code == 200 and isinstance(msgs, list):
-            for m in reversed(msgs):
-                a = m.get("author") or {}
-                if a.get("bot") or str(a.get("id")) != str(USER_ID):
-                    continue
-                mid = m.get("id")
-                if not mid:
-                    continue
-                text = (m.get("content") or "").strip()
-                if not text:
-                    continue
-                self._ingest(ch, mid, text)
+        # 1) 부모 채널: 사용자 글 → 새 요청 (중단·재개·중복 없는 durable 복구 스캔)
+        self._sweep_parent_channel(ch)
         # 2) 우리가 만든 결정 스레드: 미답 스레드의 사용자 자유 문장 답 회수(백업)
         code, data = api("GET", f"/channels/{ch}/threads/active")
         if code == 200 and isinstance(data, dict):
