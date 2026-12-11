@@ -59,6 +59,23 @@ def _is_done(status_norm: str) -> bool:
     return status_norm == "done"
 
 
+def _fingerprint(res: dict) -> str:
+    """결과 내용 지문 — 같은 task_id 라도 내용이 바뀌면 다른 값이 된다.
+
+    '순수 중복'만 막기 위한 것이다. 요약·판정·needs_user 등이 달라졌다면(작업자가
+    내용을 고쳐 다시 보낸 경우) 지문이 달라져 재발행이 통과한다.
+    """
+    import hashlib
+    payload = {
+        "status": _norm_status(res),
+        "summary": (res.get("summary") or "") if isinstance(res.get("summary"), str) else "",
+        "needs_user": res.get("needs_user") is True,
+        "decisions": res.get("decisions") or [],
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def _load_seen() -> dict:
     try:
         with open(SEEN_PATH, encoding="utf-8") as f:
@@ -111,11 +128,20 @@ def _decide(res: dict) -> tuple[int, str]:
     # done 이 아니면(needs_user·failed·그 밖) 상태가 바뀌는 발행일 수 있으니 통과.
     if not _is_done(new_status):
         return ALLOW, f"status={new_status!r} not done — allow"
-    # 여기부터: 이번 결과가 done. 이전이 done 이면 순수 중복.
+    # 여기부터: 이번 결과가 done. 이전이 **같은 내용의** done 이면 순수 중복.
     seen = _load_seen()
     prev = seen.get(tid)
-    if isinstance(prev, str) and _is_done(prev):
-        return DUPLICATE, f"already published done for {tid} (ledger)"
+    fp = _fingerprint(res)
+    if isinstance(prev, dict):
+        prev_status = prev.get("status")
+        prev_fp = prev.get("fp")
+        if isinstance(prev_status, str) and _is_done(prev_status):
+            if prev_fp == fp:
+                return DUPLICATE, f"identical done already published for {tid} (ledger fp)"
+            return ALLOW, f"done content changed for {tid} — allow re-publish"
+    elif isinstance(prev, str) and _is_done(prev):
+        # 구 형식(지문 없음): 내용 비교 불가 → 순수 중복으로 본다(안전).
+        return DUPLICATE, f"already published done for {tid} (legacy ledger)"
     if _db_has_done(tid):
         return DUPLICATE, f"already published done for {tid} (db ledger)"
     return ALLOW, f"first done for {tid} — allow"
@@ -142,7 +168,7 @@ def cmd_commit(res: dict) -> int:
         fcntl.flock(lf, fcntl.LOCK_EX)
         try:
             seen = _load_seen()
-            seen[tid] = new_status
+            seen[tid] = {"status": new_status, "fp": _fingerprint(res)}
             # 무한 성장 방지: 최근 2000개만 유지(dict 순서 = 삽입 순서).
             if len(seen) > 2000:
                 for k in list(seen.keys())[: len(seen) - 2000]:

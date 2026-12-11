@@ -100,6 +100,27 @@ def test_db_ledger_duplicate_blocked():
         check("db ledger done → duplicate skip (10)", 10, r.returncode)
 
 
+
+def test_same_task_changed_summary_republished():
+    """같은 task_id 라도 요약이 바뀌면(작업자가 내용 고쳐 재발행) 통과해야 한다."""
+    with tempfile.TemporaryDirectory() as tmp:
+        _run(tmp, "commit", {"task_id": "req-G", "status": "done", "summary": "first"})
+        rc = _run(tmp, "check", {"task_id": "req-G", "status": "done", "summary": "second"})
+        check("done with changed summary → allow (0)", 0, rc)
+
+
+def test_identical_done_still_blocked_after_change():
+    """내용이 바뀌어 통과한 뒤, 그 새 내용이 또 중복이면 다시 막힌다."""
+    with tempfile.TemporaryDirectory() as tmp:
+        r1 = {"task_id": "req-H", "status": "done", "summary": "v1"}
+        r2 = {"task_id": "req-H", "status": "done", "summary": "v2"}
+        _run(tmp, "commit", r1)
+        _run(tmp, "commit", r2)   # v2 로 갱신
+        rc = _run(tmp, "check", r2)
+        check("identical v2 done → skip (10)", 10, rc)
+
+
+
 test_first_done_allowed()
 test_duplicate_done_blocked()
 test_done_then_needs_user_allowed()
@@ -107,6 +128,8 @@ test_failed_then_done_allowed()
 test_needs_user_true_counts_as_needs_user()
 test_no_task_id_allowed()
 test_db_ledger_duplicate_blocked()
+test_same_task_changed_summary_republished()
+test_identical_done_still_blocked_after_change()
 
 print("----")
 print(f"RESULT: pass={pass_n} fail={fail_n}")
