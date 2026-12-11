@@ -75,17 +75,36 @@ Done when: you hold a `chat_id` for the task and its `created` event is on the b
 
 **Do not hand-write the brief.** Render it with `scripts/brief.py` so the base
 brief stays byte-identical to today's and a persona (when the task carries one)
-is injected the same way every time. Then send that text with
-`chat_send_message` to the `chat_id`.
+is injected the same way every time. Hand-writing has already dropped a
+persona's `must_not` from a real dispatch — the renderer is the only correct
+source.
 
-Render from the dispatch event value the wake gave you:
+Render from the dispatch event value the wake gave you, write it to a file, and
+send **that file's exact text** with `chat_send_message` to the `chat_id`:
 
 ```bash
 # event = the dispatch_events[].value JSON object from the wake payload
-python3 scripts/brief.py --dispatch-event "$event" --chat-id "$chat_id"
+python3 scripts/brief.py --dispatch-event "$event" --chat-id "$chat_id" > /tmp/brief_$task_id.md
 # or, to look the record up on the topic by id:
-python3 scripts/brief.py --task-id <task_id> --chat-id "$chat_id"
+python3 scripts/brief.py --task-id <task_id> --chat-id "$chat_id" > /tmp/brief_$task_id.md
 ```
+
+If the task needs extra constraints, append them **below** the rendered text
+(the rendered block must stay whole); never retype or trim it.
+
+**Verify before you send.** Run the same brief through `--verify` so a
+hand-written or trimmed brief cannot slip through:
+
+```bash
+python3 scripts/brief.py --dispatch-event "$event" --chat-id "$chat_id" \
+  --verify /tmp/brief_$task_id.md
+```
+
+`--verify` exits `0` when the file still contains the full rendered brief
+(exact match, or rendered-block-then-addendum) and exits `1` otherwise, naming
+what is missing — a missing `## 이 대화의 역할` block, a specific `must_not`
+line, the safety line, the `publish-result` command, or the `## 목표` section.
+**Do not send a brief that fails `--verify`.** Re-render it instead.
 
 Always pass `--chat-id` with the `chat_id` Step 3 created, so the rendered
 brief and its `publish-result` command carry it.
@@ -108,7 +127,7 @@ into a persona. Add requirements/constraints the task carries on top of the
 rendered text if needed; never include another task's decisions, the user's
 personal data, or a token.
 
-Done when: the message is delivered.
+Done when: the message is delivered and `--verify` passed on the exact text sent.
 
 ### Step 5: Verify the brief landed, then record the dispatch
 

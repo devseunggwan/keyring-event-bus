@@ -11,6 +11,7 @@ CLI:
     python3 scripts/brief.py --dispatch-event <json>     # dispatch 이벤트 레코드 → 브리프 stdout
     python3 scripts/brief.py --task-id <id>              # dispatch 토픽에서 그 레코드를 찾아 렌더
     python3 scripts/brief.py --render <json> [--strict]  # task/dispatch 값을 직접 넘김(테스트·검증용)
+    python3 scripts/brief.py --verify <file> ...         # 보내려는 브리프가 렌더 결과와 일치하는지 검증
 
 순수 함수(import 해서 씀):
     resolve_persona(context, lane, library) -> dict | None
@@ -216,6 +217,77 @@ def render(task: dict, dispatch_value: dict, library: dict | None = None,
     return render_persona_block(persona) + "\n\n" + base
 
 
+# -------------------------------------------------------------------- verify
+#
+# 손으로 쓴 브리프가 brief.py 렌더 결과를 대신하지 못하게 하는 검증 장치.
+# 문구만으로는 안 지켜진 게 실측으로 드러났다(헌드헌터 must_not 이 배분 브리프에
+# 한 번도 안 실림). 그래서 콘솔이 보내려는 텍스트를 렌더 결과와 **바이트 대조**하고,
+# 어긋나면 페르소나·must_not 블록 누락을 구체적으로 짚어 exit≠0 으로 막는다.
+
+def _norm_trailing(s: str) -> str:
+    """끝의 개행만 정규화한다(본문 내부는 건드리지 않는다)."""
+    return (s or "").rstrip("\n")
+
+
+def verify(sent_text: str, task: dict, dispatch_value: dict,
+           library: dict | None = None) -> tuple[bool, list[str]]:
+    """보내려는 브리프가 렌더 결과와 일치하는지 확인한다.
+
+    반환: (ok, problems). ok=False 면 problems 에 무엇이 빠지고/달라졌는지 담힌다.
+    - 1차: 렌더 결과와 바이트 대조(끝 개행만 정규화). 완전히 같으면 통과.
+    - 2차: 렌더 결과가 보내는 텍스트에 **통째로** 들어 있으면 통과(스킬이 허용하는
+      '렌더 결과 뒤에 과제별 제약을 덧붙임' 케이스). 빠진 조각이 있으면 실패.
+    - 실패 시: 페르소나 블록·must_not·안전 문구·결과 명령 중 무엇이 빠졌는지 짚는다.
+    """
+    task = task or {}
+    dispatch_value = dispatch_value or {}
+    library = library if library is not None else load_library()
+    lane = (task.get("lane") or dispatch_value.get("lane") or "").strip()
+    context = task.get("context") or dispatch_value.get("context") or {}
+    persona = resolve_persona(context, lane, library)
+
+    expected = render(task, dispatch_value, library, warn=False)
+    sent_norm = _norm_trailing(sent_text)
+    exp_norm = _norm_trailing(expected)
+
+    # 페르소나가 없어야 하는데 역할 블록이 끼어 있으면 잘못된 주입 — 서브스트링 통과보다 먼저 막는다.
+    if persona is None and PERSONA_BLOCK_HEADER in sent_text:
+        return False, ["페르소나가 지정되지 않았는데 역할 블록이 들어 있습니다."]
+
+    # 1차: 완전 일치.
+    if sent_norm == exp_norm:
+        return True, []
+    # 2차: 렌더 결과가 보내는 텍스트에 통째로 들어 있으면(뒤에 덧붙임) 통과.
+    if exp_norm and exp_norm in sent_norm:
+        return True, []
+
+    problems: list[str] = ["보내려는 브리프가 brief.py 렌더 결과를 담고 있지 않습니다(손편집 의심)."]
+
+    if persona is not None:
+        title = persona.get("title") or persona.get("id") or ""
+        if PERSONA_BLOCK_HEADER not in sent_text:
+            problems.append(f"페르소나 역할 블록('{PERSONA_BLOCK_HEADER}')이 빠졌습니다.")
+        if title and title not in sent_text:
+            problems.append(f"페르소나 제목('{title}')이 빠졌습니다.")
+        for item in persona.get("must_not") or []:
+            item = str(item).strip()
+            if item and f"- {item}" not in sent_text:
+                problems.append(f"must_not 항목이 빠졌습니다: {item}")
+        if PERSONA_SAFETY_LINE not in sent_text:
+            problems.append("페르소나 안전 고정 문구가 빠졌습니다.")
+
+    # 베이스 브리프 최소 요건(결과 명령·목표) — 손편집이 통째로 빠뜨리는 것을 막는다.
+    task_id = (task.get("task_id") or dispatch_value.get("task_id") or "").strip()
+    if task_id and task_id not in sent_text:
+        problems.append(f"task_id('{task_id}')가 브리프에 없습니다.")
+    if "publish-result" not in sent_text:
+        problems.append("결과 발행 명령(publish-result)이 빠졌습니다.")
+    if "## 목표" not in sent_text:
+        problems.append("'## 목표' 절이 빠졌습니다.")
+
+    return False, problems
+
+
 # ------------------------------------------------------------------------ CLI
 
 def _load_dispatch_event(args) -> dict:
@@ -253,6 +325,9 @@ def main(argv=None) -> int:
     ap.add_argument("--chat-id", help="Step 3 에서 만든 새 chat_id(브리프·결과 명령에 들어간다)")
     ap.add_argument("--strict", action="store_true",
                     help="알 수 없는 persona id 면 exit 2 (검증/CI 용)")
+    ap.add_argument("--verify",
+                    help="이 텍스트파일이 brief.py 렌더 결과와 일치하는지 검증(손편집 차단). "
+                         "--dispatch-event/--render/--task-id 로 기대 브리프를 정한다")
     args = ap.parse_args(argv)
 
     library = load_library()
@@ -265,6 +340,26 @@ def main(argv=None) -> int:
     explicit = (task.get("context") or {}).get("persona")
     unknown = (isinstance(explicit, str) and explicit.strip()
                and _persona_by_id(explicit, library) is None)
+
+    if args.verify:
+        try:
+            with open(args.verify, encoding="utf-8") as f:
+                sent_text = f.read()
+        except FileNotFoundError:
+            print(f"verify: 파일을 찾지 못했습니다: {args.verify}", file=sys.stderr)
+            return 3
+        ok, problems = verify(sent_text, task, event, library)
+        if ok:
+            print("verify: OK — 렌더 결과와 일치합니다.")
+            return 0
+        print("verify: FAIL — 손으로 쓴 브리프가 렌더 결과를 대신하지 못합니다.",
+              file=sys.stderr)
+        for p in problems:
+            print(f"  - {p}", file=sys.stderr)
+        print("\n다음으로 다시 렌더하세요:\n"
+              "  python3 scripts/brief.py --dispatch-event \"$event\" --chat-id \"$chat_id\"",
+              file=sys.stderr)
+        return 1
 
     text = render(task, event, library, warn=True)
     sys.stdout.write(text)
