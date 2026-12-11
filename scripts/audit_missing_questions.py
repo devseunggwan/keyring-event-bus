@@ -36,6 +36,10 @@ AUDIT_STATE = os.path.join(STATE, "audit_missing.json")
 VIOLATIONS = os.path.join(STATE, "missing_questions.jsonl")
 BROKERS = os.environ.get("RPK_BROKERS", "127.0.0.1:9092")
 
+# 버스 시스템 값(라벨·세션)은 영어 단일 출처(scripts/vocab.py)를 쓴다.
+sys.path.insert(0, os.path.join(ROOT, "scripts"))
+import vocab  # noqa: E402
+
 # ---- 적발 규칙 (2026-12-05 22:10 개정: 오탐 필터)
 # 1) 요청형 문장 패턴만 인정한다. 단순 키워드 포함 여부로 판정하지 않는다.
 #    문장마다 (a) 라벨/데이터플래그 제외 (b) 문장 종결 어미 요구 를 거친 뒤에만 매치한다.
@@ -161,13 +165,13 @@ def auto_publish(tid: str, summary: str) -> bool:
     q = {
         "request_id": rid,
         "task_id": tid,
-        "title": (summary.splitlines()[0][:100] if summary else f"{tid} 결정 필요"),
+        "title": (summary.splitlines()[0][:100] if summary else vocab.TITLE_AUDIT_FALLBACK.format(tid=tid)),
         "why": summary[:600],
         "body": summary[:600],
-        "options": [{"label": "진행", "impact": "맡긴 대로 진행"},
-                    {"label": "보류", "impact": "지금은 하지 않음"}],
-        "recommended": "진행",
-        "session": f"자동 적발 {tid}",
+        "options": [{"label": vocab.DECISION_APPROVE, "impact": vocab.NOTE_AUDIT_APPROVE},
+                    {"label": vocab.DECISION_HOLD, "impact": vocab.NOTE_AUDIT_HOLD}],
+        "recommended": vocab.DECISION_APPROVE,
+        "session": f"{vocab.SESSION_PREFIX_AUDIT}{tid}",
         "source": "audit-auto",
     }
     r = subprocess.run(["rpk", "topic", "produce", "orchestration.decision_requests", "-f", "%v"],
