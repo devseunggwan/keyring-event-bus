@@ -1477,7 +1477,42 @@ def _resolve_request(state: dict, tid: str, now=None):
     return chosen[4], not chosen[0], True
 
 
-def _orphan_thread_for(state: dict, tid: str) -> str | None:
+def _tid_from_rec_key(rec_key: str) -> str:
+    """폴백 스레드 캐시 키(`tid:partition:offset`)에서 task_id 를 복원한다."""
+    rk = str(rec_key)
+    parts = rk.rsplit(":", 2)
+    return parts[0] if len(parts) == 3 else rk
+
+
+def _orphan_result_thread_name(tid: str, task_title: str | None,
+                               summary: str | None, limit: int = 60) -> str:
+    """폴백 스레드 이름(순수). task 제목이 결과를 구분하지 못하면 결과 요약 첫 줄을 덧붙인다.
+
+    예전엔 task_id 당 스레드 하나라 같은 task 의 서로 다른 결과가 한 스레드에 몰려
+    어느 요청의 결과인지 알 수 없었다(2026-12-12 승관님 "이렇게 앞으로 보내지마라").
+    이제 결과마다 스레드가 하나이므로, 제목도 결과마다 달라야 한다:
+      · task 제목이 있고 task_id 와 다르면 → 그 제목
+      · 결과 요약 첫 줄이 있으면 → 제목 뒤에 ` · 요약` 으로 덧붙여 구분
+      · 둘 다 없으면 → `결과 {tid}`
+    """
+    base = _clean_thread_name(task_title or "", limit)
+    if not base or base == tid:
+        base = ""
+    extra = ""
+    if isinstance(summary, str) and summary.strip():
+        first = summary.strip().splitlines()[0].strip()
+        extra = _clean_thread_name(first, limit)
+    if base and extra and extra != base:
+        return f"{base} · {extra}"[:limit]
+    if base:
+        return base[:limit]
+    if extra:
+        return extra[:limit]
+    return f"결과 {tid}"[:limit]
+
+
+def _orphan_thread_for(state: dict, tid: str, rec_key: str | None = None,
+                       summary: str | None = None) -> str | None:
     """브리지가 모르는 task(앱 채팅에서 태어난 task 등)의 결과 스레드를 확보한다.
 
     `_resolve_request` 가 requests/questions 에서 못 찾은 task_id 는 원 요청 메시지가
@@ -1485,37 +1520,44 @@ def _orphan_thread_for(state: dict, tid: str) -> str | None:
     공개 스레드를 만들어 거기에 결과를 넣는다(승관님 2026-12-11 "키링 구조에 맞게 루프가
     돌게"). 부모 채널엔 포인터 한 줄만.
 
-    중복 방지: task_id 별 스레드를 state["orphan_threads"][tid] 에 캐시해 같은 task 결과가
-    여러 번 와도 스레드는 하나. 캐시 검증이 일시 실패하면 캐시를 유지한다(404/403만 비움).
+    **결과 1건 = 스레드 1건**: 캐시 키를 task_id 가 아니라 결과 레코드 고유값
+    (`tid:partition:offset`)으로 잡아, 같은 task 의 서로 다른 결과가 한 스레드에 몰리지
+    않게 한다. 같은 결과 레코드의 재처리(재시도·재폴)는 같은 스레드를 재사용한다(중복
+    스레드 금지). 캐시 검증이 일시 실패하면 캐시를 유지한다(404/403만 비움).
+
+    rec_key 가 없으면(구 호출) task_id 를 키로 쓴다(하위 호환).
     """
     parent_ch = state.get("channel_id")
     if not parent_ch:
         return None
+    key = rec_key or tid
     othreads = state.setdefault("orphan_threads", {})
-    cached = othreads.get(tid)
+    cached = othreads.get(key)
     if cached:
         code, ch = api("GET", f"/channels/{cached}")
         if code == 200 and isinstance(ch, dict):
             return cached
         if code in (403, 404):
-            othreads.pop(tid, None)
+            othreads.pop(key, None)
         else:
             print(f"orphan thread cache GET {cached} -> {code} (transient, keep cached)", flush=True)
             return cached
     task_title = _task_title_from_queue(tid)
-    name = _result_thread_name(tid, None, task_title)
+    name = _orphan_result_thread_name(tid, task_title, summary)
     code, th = api("POST", f"/channels/{parent_ch}/threads",
                    {"name": name, "type": 11,
                     "auto_archive_duration": THREAD_ARCHIVE_DURATION})
     if code in (200, 201) and isinstance(th, dict) and th.get("id"):
-        othreads[tid] = th["id"]
+        othreads[key] = th["id"]
+        # thread_id -> task_id 매핑을 남긴다(캐시 키가 결과 단위라 값만으론 task 를 못 되찾음).
+        state.setdefault("orphan_thread_tasks", {})[str(th["id"])] = tid
         # 워터마크를 생성 시점 snowflake 로 심는다(첫 스윕 전 사용자 후속 글 회수).
         wm = state.setdefault("result_sweep_watermark", {})
         wm.setdefault(th["id"], str(th["id"]))
         save_state(state)
-        print(f"orphan result thread created {tid} -> {th['id']}", flush=True)
+        print(f"orphan result thread created {tid} [{key}] -> {th['id']}", flush=True)
         return th["id"]
-    print(f"orphan result thread create failed {tid} -> {code} {th}", flush=True)
+    print(f"orphan result thread create failed {tid} [{key}] -> {code} {th}", flush=True)
     return None
 
 
@@ -1616,7 +1658,11 @@ def _reply_result_sync(state: dict) -> None:
             meta = {}
             q_meta = None
             parent_ch = state.get("channel_id")
-            target_ch = _orphan_thread_for(state, tid)
+            # 결과 1건 = 스레드 1건: 레코드 고유 키로 캐시해 서로 다른 결과가 한 스레드에
+            # 몰리지 않게 한다. summary 로 스레드 제목도 결과마다 구분한다.
+            _orph_sum = res.get("summary") if isinstance(res.get("summary"), str) else None
+            target_ch = _orphan_thread_for(state, tid, rec_key=f"{tid}:{part}:{rec.get('offset')}",
+                                           summary=_orph_sum)
             is_result_thread = bool(target_ch)
             if not target_ch:
                 print(f"result dropped {tid} p{part}o{rec.get('offset')}: "
@@ -2801,9 +2847,12 @@ class Bridge:
         for tid, th in (self.state.get("result_threads") or {}).items():
             if str(th) == str(ch):
                 return tid
-        for tid, th in (self.state.get("orphan_threads") or {}).items():
+        for th, tid in (self.state.get("orphan_thread_tasks") or {}).items():
             if str(th) == str(ch):
                 return tid
+        for key, th in (self.state.get("orphan_threads") or {}).items():
+            if str(th) == str(ch):
+                return _tid_from_rec_key(key)
         for tid, meta in (self.state.get("requests") or {}).items():
             if str(meta.get("message_id")) == str(ch):
                 return tid

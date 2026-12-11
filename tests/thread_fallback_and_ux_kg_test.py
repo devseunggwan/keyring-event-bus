@@ -434,12 +434,22 @@ def test_orphan_result_posts_to_fallback_thread():
 
 
 def test_orphan_same_task_three_results_one_thread():
-    """같은 task 결과 3건이 와도 스레드는 1개(캐시 재사용)."""
+    """같은 task 의 **서로 다른 결과 3건**은 스레드도 3개(결과 1건 = 스레드 1건).
+
+    2026-12-12 승관님 "이렇게 앞으로 보내지마라": 예전엔 task_id 당 스레드 하나라 서로 다른
+    결과가 한 스레드에 몰려 어느 요청인지 알 수 없었다. 이제 결과 레코드마다 스레드를 따로
+    만들어 구분한다.
+    """
     st = {"requests": {}, "questions": {}, "result_offsets": {}, "replied_results": [],
           "result_msgs": {}, "result_threads": {}, "orphan_threads": {}, "channel_id": "PARENT"}
     results = [{"task_id": "req-appchat-2", "status": "done", "summary": f"결과 {i}"} for i in range(3)]
     threads, posts, st = _run_reply(st, results, 1_800_000_000)
-    check("⑦ three results → one orphan thread", 1, len(threads))
+    check("⑦ three distinct results → three orphan threads", 3, len(threads))
+    # 세 결과가 서로 다른 스레드로 게시돼야 한다(한 스레드에 몰리지 않음).
+    body_chans = [p["path"].split("/channels/")[1].split("/messages")[0]
+                  for p in posts if "embeds" in (p.get("body") or {})]
+    check("⑦ each result posted to its own thread", 3, len(set(body_chans)))
+    check("⑦ orphan_threads keyed per record (3 entries)", 3, len(st.get("orphan_threads") or {}))
 
 
 def test_test_prefix_results_still_dropped():
