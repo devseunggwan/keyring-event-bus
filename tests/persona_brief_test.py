@@ -183,6 +183,77 @@ check("safety-line: output-format only",
       "산출물 형식만 정한다" in brief.PERSONA_SAFETY_LINE
       and "말투" not in brief.PERSONA_SAFETY_LINE)
 
+# 12) 헌드헌터 must_not 보강 — 외부 연락·지원·전송 금지가 라이브러리·브리프에 실린다
+_hh = lib()["personas"]["headhunter"]
+_hh_must = "\n".join(_hh.get("must_not") or [])
+check("headhunter: must_not forbids external contact",
+      "외부 사람·기관에 연락" in _hh_must)
+check("headhunter: must_not forbids application submission",
+      "지원서" in _hh_must and "제출" in _hh_must)
+check("headhunter: must_not forbids sending personal docs",
+      "이력서" in _hh_must and "전송" in _hh_must)
+check("headhunter: must_not names the user's boundary",
+      "승관님 몫" in _hh_must)
+_t = ev(lane="research", context={"goal": "추천해라", "persona": "headhunter"})
+_out, _ = render_capture({"task_id": _t["task_id"], "lane": _t["lane"],
+                          "context": _t["context"]}, _t, lib())
+check("headhunter: external-contact ban rendered in brief",
+      "외부 사람·기관에 연락" in _out)
+
+# 13) --verify 모드 — 손편집·누락을 잡아낸다
+def _render(task, event, chat_id=""):
+    buf, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(buf), redirect_stderr(err):
+        brief.main(["--render", json.dumps(event), "--chat-id", chat_id])
+    return buf.getvalue()
+
+def _verify_file(text, event, chat_id=""):
+    import tempfile
+    fd, path = tempfile.mkstemp(suffix=".md")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        ok, problems = brief.verify(text, {"task_id": event.get("task_id"),
+                                           "lane": event.get("lane"),
+                                           "chat_id": chat_id,
+                                           "context": event.get("context") or {},
+                                           "goal": event.get("goal")}, event, lib())
+        return ok, problems
+    finally:
+        os.unlink(path)
+
+_ev = {"task_id": "req-v", "lane": "research", "goal": "추천해라",
+       "context": {"persona": "headhunter"}}
+_good = _render({"task_id": "req-v", "lane": "research", "goal": "추천해라",
+                 "context": {"persona": "headhunter"}},
+                {"task_id": "req-v", "lane": "research", "goal": "추천해라",
+                 "context": {"persona": "headhunter"}}, "chat-v")
+_ok, _probs = _verify_file(_good, _ev, "chat-v")
+check("verify: exact rendered brief passes", _ok, str(_probs))
+
+_ok2, _ = _verify_file(_good + "\n\n## 추가 제약\n- 이번엔 신규만\n", _ev, "chat-v")
+check("verify: rendered brief + addendum passes", _ok2)
+
+_hand = "# 작업 브리프: req-v\n\n## 목표\n추천해라\n\nscripts/router.sh publish-result '{}'\n"
+_ok3, _probs3 = _verify_file(_hand, _ev, "chat-v")
+check("verify: hand-written missing persona fails", not _ok3)
+check("verify: names missing role block",
+      any("역할 블록" in p for p in _probs3), str(_probs3))
+check("verify: names missing must_not",
+      any("must_not" in p for p in _probs3), str(_probs3))
+
+# 페르소나 없는 기대에 역할 블록이 끼면 실패
+_nop_ev = {"task_id": "req-n", "lane": "build", "goal": "구현해라", "context": {}}
+_ok4, _probs4 = _verify_file("## 이 대화의 역할\njunk\n", _nop_ev)
+check("verify: unexpected role block fails", not _ok4)
+check("verify: names unexpected role block",
+      any("지정되지 않았는데 역할 블록" in p for p in _probs4), str(_probs4))
+
+# CLI --verify 종료코드: 파일 없음 → 3
+import tempfile as _tf
+rc_missing = brief.main(["--render", json.dumps(_ev), "--verify", "/tmp/definitely_missing_brief.md"])
+check("verify CLI: missing file exit 3", rc_missing == 3, f"rc={rc_missing}")
+
 print()
 if failures:
     print(f"FAILED ({len(failures)}): {', '.join(failures)}")
