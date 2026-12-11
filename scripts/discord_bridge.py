@@ -172,6 +172,7 @@ def load_state() -> dict:
     s.setdefault("requests", {})
     s.setdefault("result_offsets", {})
     s.setdefault("result_threads", {})
+    s.setdefault("orphan_threads", {})
     s.setdefault("thread_parents", {})
     return s
 
@@ -1333,6 +1334,65 @@ def _resolve_request(state: dict, tid: str, now=None):
     return chosen[4], not chosen[0], True
 
 
+def _orphan_thread_for(state: dict, tid: str) -> str | None:
+    """브리지가 모르는 task(앱 채팅에서 태어난 task 등)의 결과 스레드를 확보한다.
+
+    `_resolve_request` 가 requests/questions 에서 못 찾은 task_id 는 원 요청 메시지가
+    없다(디스코드에 쓴 요청이 아니라서). 이때 결과를 버리지 않고 q-keyring 채널에
+    공개 스레드를 만들어 거기에 결과를 넣는다(승관님 2026-12-11 "키링 구조에 맞게 루프가
+    돌게"). 부모 채널엔 포인터 한 줄만.
+
+    중복 방지: task_id 별 스레드를 state["orphan_threads"][tid] 에 캐시해 같은 task 결과가
+    여러 번 와도 스레드는 하나. 캐시 검증이 일시 실패하면 캐시를 유지한다(404/403만 비움).
+    """
+    parent_ch = state.get("channel_id")
+    if not parent_ch:
+        return None
+    othreads = state.setdefault("orphan_threads", {})
+    cached = othreads.get(tid)
+    if cached:
+        code, ch = api("GET", f"/channels/{cached}")
+        if code == 200 and isinstance(ch, dict):
+            return cached
+        if code in (403, 404):
+            othreads.pop(tid, None)
+        else:
+            print(f"orphan thread cache GET {cached} -> {code} (transient, keep cached)", flush=True)
+            return cached
+    task_title = _task_title_from_queue(tid)
+    name = _result_thread_name(tid, None, task_title)
+    code, th = api("POST", f"/channels/{parent_ch}/threads",
+                   {"name": name, "type": 11,
+                    "auto_archive_duration": THREAD_ARCHIVE_DURATION})
+    if code in (200, 201) and isinstance(th, dict) and th.get("id"):
+        othreads[tid] = th["id"]
+        # 워터마크를 생성 시점 snowflake 로 심는다(첫 스윕 전 사용자 후속 글 회수).
+        wm = state.setdefault("result_sweep_watermark", {})
+        wm.setdefault(th["id"], str(th["id"]))
+        save_state(state)
+        print(f"orphan result thread created {tid} -> {th['id']}", flush=True)
+        return th["id"]
+    print(f"orphan result thread create failed {tid} -> {code} {th}", flush=True)
+    return None
+
+
+def _record_orphan_result(tid: str, part: str, offset: int, res: dict) -> None:
+    """매칭 실패로 결과를 버릴 때 durable 목록(state/orphan_results.jsonl)에 남긴다.
+
+    나중에 재전송·감사할 수 있게 원 레코드를 한 줄로 append 한다. 실패해도 본 흐름은
+    막지 않는다(로그만).
+    """
+    try:
+        path = os.path.join(ROOT, "state", "orphan_results.jsonl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        rec = {"task_id": tid, "partition": part, "offset": offset,
+               "ts": int(time.time()), "result": res}
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        traceback.print_exc()
+
+
 def _reply_result_sync(state: dict) -> None:
     """orchestration.results 를 따라가며, 요청/질문의 결과를 '원 스레드'에 올린다.
     - 일반 요청(requests): 원 요청 메시지에 결과 스레드를 확보해 그 안에 올린다.
@@ -1370,30 +1430,71 @@ def _reply_result_sync(state: dict) -> None:
         # 질문(questions) 매칭은 접두사와 무관하게 살린다. publish-request 는 접두사 없는
         # request_id/task_id 도 받으므로, 접두사 검사로만 거르면 그런 결정 질문의 결과가
         # 조용히 유실된다(오프셋만 전진). 일반 요청은 기존대로 접두사를 요구한다.
-        if not (is_request_like or from_questions) or not matched_key or key in replied:
+        is_orphan = False  # 브리지가 모르는 task(앱 채팅 등)의 결과를 폴백 스레드로 게시
+        if key in replied:
+            # 이미 답장 완료한 결과(재처리) — 조용히 오프셋만 전진.
             offs[part] = nxt
             save_state(state)
             continue
-        # 부모 메타: 결정 질문이면 questions[request_id], 일반 요청이면 requests[task_id].
-        if from_questions:
-            q_meta = (state.get("questions") or {}).get(matched_key)
-            meta = q_meta or {}
-        else:
-            meta = reqs[matched_key]
-            # 이 요청의 task_id 로 등록된 질문 스레드가 있으면 그 스레드로 결과를 보낸다.
-            # 한 task 에 질문이 여럿일 수 있으므로, 정리된 것/cleanup_due 지난 것을 건너뛰고
-            # **살아있는** 질문 스레드를 고른다(삽입 순서에 기대지 않음).
+        if not matched_key:
+            # 매칭 실패: 테스트 결과는 채널에 쌓이면 안 되므로 버린다(로그+기록은 남긴다).
+            if tid.startswith("test-") or tid.startswith("e2e-"):
+                print(f"result dropped {tid} p{part}o{rec.get('offset')}: "
+                      f"test/e2e result discarded", flush=True)
+                _record_orphan_result(tid, part, rec.get("offset", 0), res)
+                offs[part] = nxt
+                save_state(state)
+                continue
+            # 브리지가 모르는 task 라도 결과를 버리지 않는다. tid·상태가 정상이면
+            # q-keyring 채널에 폴백 스레드를 만들어 거기에 게시한다(앱 채팅 task 결과).
+            if tid and _result_status_key(res.get("status"), res.get("needs_user") is True):
+                print(f"result unmatched {tid} p{part}o{rec.get('offset')}: "
+                      f"no request/question — posting to orphan fallback thread", flush=True)
+                is_orphan = True
+                matched_key = tid  # task 제목 조회·추적 키로 사용
+                from_questions = False
+            else:
+                print(f"result dropped {tid} p{part}o{rec.get('offset')}: "
+                      f"no matching request/question (empty tid or bad status)", flush=True)
+                _record_orphan_result(tid, part, rec.get("offset", 0), res)
+                offs[part] = nxt
+                save_state(state)
+                continue
+        if is_orphan:
+            # 폴백 스레드 확보(캐시 재사용). 부모 채널엔 포인터 한 줄.
+            meta = {}
             q_meta = None
-            best_created = -1
-            for q in (state.get("questions") or {}).values():
-                if q.get("task_id") not in (tid, matched_key):
-                    continue
-                if not _question_live(q, now):
-                    continue
-                created = int(q.get("created_at") or 0)
-                if created >= best_created:
-                    best_created = created
-                    q_meta = q
+            parent_ch = state.get("channel_id")
+            target_ch = _orphan_thread_for(state, tid)
+            is_result_thread = bool(target_ch)
+            if not target_ch:
+                print(f"result dropped {tid} p{part}o{rec.get('offset')}: "
+                      f"orphan thread create failed", flush=True)
+                _record_orphan_result(tid, part, rec.get("offset", 0), res)
+                offs[part] = nxt
+                save_state(state)
+                continue
+        else:
+            # 부모 메타: 결정 질문이면 questions[request_id], 일반 요청이면 requests[task_id].
+            if from_questions:
+                q_meta = (state.get("questions") or {}).get(matched_key)
+                meta = q_meta or {}
+            else:
+                meta = reqs[matched_key]
+                # 이 요청의 task_id 로 등록된 질문 스레드가 있으면 그 스레드로 결과를 보낸다.
+                # 한 task 에 질문이 여럿일 수 있으므로, 정리된 것/cleanup_due 지난 것을 건너뛰고
+                # **살아있는** 질문 스레드를 고른다(삽입 순서에 기대지 않음).
+                q_meta = None
+                best_created = -1
+                for q in (state.get("questions") or {}).values():
+                    if q.get("task_id") not in (tid, matched_key):
+                        continue
+                    if not _question_live(q, now):
+                        continue
+                    created = int(q.get("created_at") or 0)
+                    if created >= best_created:
+                        best_created = created
+                        q_meta = q
         # summary·status 가 문자열이 아닐 수 있다(예: status 숫자). `.strip()` 이 예외를
         # 던지면 이 배치 뒤 결과가 안 도므로 안전하게 문자열로 만든다(#1).
         _summary_raw = res.get("summary")
@@ -1416,40 +1517,42 @@ def _reply_result_sync(state: dict) -> None:
         # 부모 채널엔 포인터 한 줄만 둔다. 스레드는 지우지 않고 아카이브한다.
         #   (1) 일반 요청 → 원 요청 메시지에 결과 스레드 확보/재사용(_result_thread_for).
         #   (2) 결정 질문 → 그 질문의 스레드(thread_id)에 결과를 답장.
+        #   (3) 브리지가 모르는 task(앱 채팅 등) → 폴백 스레드(_orphan_thread_for, 위에서 확보).
         parent_ch = state.get("channel_id")
-        target_ch = None
-        is_result_thread = False
         thread_q_meta = None  # 결과를 답장하는 대상이 '질문 스레드'일 때 그 메타
-        if q_meta and q_meta.get("thread_id") and not q_meta.get("cleaned"):
-            # 질문 스레드가 아직 살아있으면(아카이브 포함) 그 스레드에 결과를 답장한다.
-            target_ch = q_meta["thread_id"]
-            thread_q_meta = q_meta
-            parent_ch = state.get("channel_id") or q_meta.get("parent_id")
-            _ensure_thread_open(target_ch)
-        elif from_questions:
-            # 결정 질문인데 스레드가 없다(정리됨/옛 기록) → 답장할 곳이 없다. 로그만.
-            print(f"skip result reply {tid}: question {matched_key} has no live thread "
-                  f"(cleaned={bool(q_meta and q_meta.get('cleaned'))})", flush=True)
-            replied.append(key)
-            state["replied_results"] = replied[-500:]
-            offs[part] = nxt
-            save_state(state)
-            continue
-        if not target_ch and not from_questions:
-            # 일반 요청 → 원 요청 메시지에 결과 스레드 확보/재사용(지우지 않는다).
-            target_ch = _result_thread_for(state, matched_key, meta)
-            is_result_thread = bool(target_ch)
+        if not is_orphan:
+            target_ch = None
+            is_result_thread = False
+            if q_meta and q_meta.get("thread_id") and not q_meta.get("cleaned"):
+                # 질문 스레드가 아직 살아있으면(아카이브 포함) 그 스레드에 결과를 답장한다.
+                target_ch = q_meta["thread_id"]
+                thread_q_meta = q_meta
+                parent_ch = state.get("channel_id") or q_meta.get("parent_id")
+                _ensure_thread_open(target_ch)
+            elif from_questions:
+                # 결정 질문인데 스레드가 없다(정리됨/옛 기록) → 답장할 곳이 없다. 로그만.
+                print(f"skip result reply {tid}: question {matched_key} has no live thread "
+                      f"(cleaned={bool(q_meta and q_meta.get('cleaned'))})", flush=True)
+                replied.append(key)
+                state["replied_results"] = replied[-500:]
+                offs[part] = nxt
+                save_state(state)
+                continue
+            if not target_ch and not from_questions:
+                # 일반 요청 → 원 요청 메시지에 결과 스레드 확보/재사용(지우지 않는다).
+                target_ch = _result_thread_for(state, matched_key, meta)
+                is_result_thread = bool(target_ch)
+                if not target_ch:
+                    # 스레드를 못 만들었다(원 메시지 없음 등) → 부모 채널로 폴백(포인터 없이 본문 게시).
+                    target_ch = meta.get("channel_id") or state.get("channel_id")
+                    is_result_thread = False
             if not target_ch:
-                # 스레드를 못 만들었다(원 메시지 없음 등) → 부모 채널로 폴백(포인터 없이 본문 게시).
-                target_ch = meta.get("channel_id") or state.get("channel_id")
-                is_result_thread = False
-        if not target_ch:
-            print(f"skip result reply {tid}: no target channel for {matched_key}", flush=True)
-            replied.append(key)
-            state["replied_results"] = replied[-500:]
-            offs[part] = nxt
-            save_state(state)
-            continue
+                print(f"skip result reply {tid}: no target channel for {matched_key}", flush=True)
+                replied.append(key)
+                state["replied_results"] = replied[-500:]
+                offs[part] = nxt
+                save_state(state)
+                continue
         ref = None
         if not is_result_thread and not (q_meta and q_meta.get("thread_id") == target_ch):
             if meta.get("message_id"):
@@ -1634,8 +1737,17 @@ def _reply_result_sync(state: dict) -> None:
             replied.append(key)
             state["replied_results"] = replied[-500:]
             # 결과 스레드(일반 요청)면 부모 채널에 포인터 한 줄을 남긴다.
+            # 폴백(orphan) 스레드는 같은 스레드에 포인터를 한 번만 남긴다(여러 결과 중복 방지).
             if is_result_thread and parent_ch and parent_ch != target_ch:
-                _post_pointer(state, parent_ch, matched_key, target_ch, status_key, title)
+                if is_orphan:
+                    posted = state.setdefault("orphan_pointer_posted", [])
+                    if target_ch not in posted:
+                        _post_pointer(state, parent_ch, matched_key, target_ch, status_key, title)
+                        posted.append(target_ch)
+                        state["orphan_pointer_posted"] = posted[-500:]
+                        save_state(state)
+                else:
+                    _post_pointer(state, parent_ch, matched_key, target_ch, status_key, title)
             # 결과 payload 에 결정이 있으면 각각 별도 스레드로 올린다(부모 요약에 섞지 않음).
             try:
                 _emit_result_decisions(state, matched_key, res)
@@ -2156,6 +2268,9 @@ def sweep_parent_channel(state: dict, bot_id: str | None, force: bool = False) -
             keep_msgs.add(str(mid))
         if rm.get("thread_id"):
             keep_msgs.add(str(rm["thread_id"]))
+    # 브리지가 모르는 task 의 폴백 스레드(orphan)도 앵커(스레드 스타터)를 보존한다.
+    for th in (state.get("orphan_threads") or {}).values():
+        keep_msgs.add(str(th))
     # 우리 것(다른 시스템 제외) — 다른 시스템 스레드 id 는 상태에 없으므로 keep 에 안 들어가지만,
     # 화이트리스트로 우리가 만든 흔적(Q접두·접수·결과)만 지운다.
     OUR_MARK = re.compile(r"^(Q\d{6}|Q999999|Q8888\d{2}|✅ \*\*요청 처리 결과\*\*|접수했습니다\.|결과 )")
@@ -2224,6 +2339,25 @@ def sweep_parent_channel(state: dict, bot_id: str | None, force: bool = False) -
     state["result_threads"] = rthreads
     save_state(state)
 
+    # 폴백(orphan) 결과 스레드도 같은 24h 규칙으로 아카이브(삭제 아님).
+    othreads = state.get("orphan_threads") or {}
+    for tid, th in list(othreads.items()):
+        try:
+            created_ms = (int(th) >> 22) + 1420070400000
+        except Exception:
+            continue
+        if not force:
+            if now - created_ms / 1000 < CHANNEL_KEEP_SECS:
+                continue
+            last_post = last_post_by_thread.get(th, 0)
+            if last_post and now - last_post < CHANNEL_KEEP_SECS:
+                continue
+        archive_thread(state, th)
+        print(f"orphan result thread sweep {tid} ({th}) archived (kept)", flush=True)
+        othreads.pop(tid, None)
+    state["orphan_threads"] = othreads
+    save_state(state)
+
     # 고아 스레드 정리: 우리 부모 채널(ch) 소속 활성 스레드 중 questions 에 없는 것.
     # 다른 parent_id 는 화이트리스트로 명시적 제외 — 절대 건드리지 않는다.
     sweep_orphan_threads(state, ch, force=force)
@@ -2245,6 +2379,8 @@ def sweep_orphan_threads(state: dict, ch: str, force: bool = False) -> None:
         if meta.get("thread_id"):
             known.add(str(meta["thread_id"]))
     for th in (state.get("result_threads") or {}).values():
+        known.add(str(th))
+    for th in (state.get("orphan_threads") or {}).values():
         known.add(str(th))
     now = int(time.time())
     removed = 0
@@ -2506,6 +2642,9 @@ class Bridge:
         못 찾으면 None.
         """
         for tid, th in (self.state.get("result_threads") or {}).items():
+            if str(th) == str(ch):
+                return tid
+        for tid, th in (self.state.get("orphan_threads") or {}).items():
             if str(th) == str(ch):
                 return tid
         for tid, meta in (self.state.get("requests") or {}).items():
@@ -2911,7 +3050,8 @@ class Bridge:
         #    - 워터마크는 **수집이 성공(complete)하고 그 안의 글이 모두 정상 ingest 된 뒤에만**
         #      전진시킨다(#3·#6). 중간 실패·페이지 상한이면 워터마크를 보존해 다음 폴에서 다시 덮는다.
         watermarks = self.state.setdefault("result_sweep_watermark", {})
-        for th in list((self.state.get("result_threads") or {}).values()):
+        for th in list((self.state.get("result_threads") or {}).values()) + \
+                list((self.state.get("orphan_threads") or {}).values()):
             tmsgs, complete = self._recent_thread_messages(th)
             if not tmsgs:
                 # 수집된 게 없어도, 끝까지 덮었으면(빈 스레드 등) 워터마크는 손대지 않는다.

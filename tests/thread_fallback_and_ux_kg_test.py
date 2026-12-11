@@ -376,6 +376,97 @@ def test_fallback_seeds_watermark():
           state["result_sweep_watermark"].get("FB-TH"))
 
 
+# ============================================================ ⑦ 브리지가 모르는 task(앱 채팅) 폴백
+def _run_reply(state, results, now, thread_ids=None):
+    """_reply_result_sync 1회. (thread_creates, posts, state) 반환."""
+    threads, posts = [], []
+    ids = list(thread_ids or [])
+    counter = {"n": 0}
+
+    def fake_consume_new(topic, offsets):
+        return [{"partition": 0, "offset": i, "parsed": r} for i, r in enumerate(results)]
+
+    def fake_api(method, path, body=None):
+        if method == "POST" and path.endswith("/threads"):
+            counter["n"] += 1
+            tid = ids.pop(0) if ids else f"TH-{counter['n']}"
+            threads.append({"path": path, "tid": tid})
+            return 201, {"id": tid}
+        if method == "POST" and path.startswith("/channels/") and path.endswith("/messages"):
+            posts.append({"path": path, "body": body})
+            return 200, {"id": "m-post"}
+        if method == "PATCH":
+            return 200, {}
+        if method == "GET":
+            return 200, {"id": path.rsplit("/", 1)[-1]}
+        return 200, {}
+
+    _o = (db.consume_new, db.api, db.save_state, db.produce)
+    real_time = db.time.time
+    db.consume_new = fake_consume_new
+    db.api = fake_api
+    db.save_state = lambda st: None
+    db.produce = lambda topic, payload: True
+    db.time.time = lambda: now
+    try:
+        db._reply_result_sync(state)
+    finally:
+        db.consume_new, db.api, db.save_state, db.produce = _o
+        db.time.time = real_time
+    return threads, posts, state
+
+
+def test_orphan_result_posts_to_fallback_thread():
+    """브리지가 모르는 req-* 결과가 버려지지 않고 새 스레드로 게시된다."""
+    st = {"requests": {}, "questions": {}, "result_offsets": {}, "replied_results": [],
+          "result_msgs": {}, "result_threads": {}, "orphan_threads": {}, "channel_id": "PARENT"}
+    threads, posts, st = _run_reply(
+        st, [{"task_id": "req-appchat-1", "status": "done", "summary": "앱 채팅 결과"}], 1_800_000_000)
+    check("⑦ orphan thread created", 1, len(threads))
+    body_chans = [p["path"].split("/channels/")[1].split("/messages")[0]
+                  for p in posts if "embeds" in (p.get("body") or {})]
+    check("⑦ orphan result posted into new thread", True,
+          bool(body_chans) and body_chans[0].startswith("TH-"))
+    check("⑦ orphan_threads cached", True, bool(st.get("orphan_threads")))
+    ptr = [p for p in posts if p["path"].startswith("/channels/PARENT/")
+           and "content" in (p.get("body") or {}) and "<#" in (p["body"]["content"] or "")]
+    check("⑦ pointer posted to parent", 1, len(ptr))
+
+
+def test_orphan_same_task_three_results_one_thread():
+    """같은 task 결과 3건이 와도 스레드는 1개(캐시 재사용)."""
+    st = {"requests": {}, "questions": {}, "result_offsets": {}, "replied_results": [],
+          "result_msgs": {}, "result_threads": {}, "orphan_threads": {}, "channel_id": "PARENT"}
+    results = [{"task_id": "req-appchat-2", "status": "done", "summary": f"결과 {i}"} for i in range(3)]
+    threads, posts, st = _run_reply(st, results, 1_800_000_000)
+    check("⑦ three results → one orphan thread", 1, len(threads))
+
+
+def test_test_prefix_results_still_dropped():
+    """test-/e2e- 접두사 결과는 여전히 버려진다(스레드 안 만든다)."""
+    st = {"requests": {}, "questions": {}, "result_offsets": {}, "replied_results": [],
+          "result_msgs": {}, "result_threads": {}, "orphan_threads": {}, "channel_id": "PARENT"}
+    threads, posts, st = _run_reply(
+        st, [{"task_id": "test-abc", "status": "done", "summary": "테스트"},
+             {"task_id": "e2e-xyz", "status": "done", "summary": "e2e"}], 1_800_000_000)
+    check("⑦ test/e2e create no thread", 0, len(threads))
+    check("⑦ test/e2e post nothing", 0, len(posts))
+    check("⑦ offsets still advance", 2, st["result_offsets"].get("0"))
+
+
+def test_orphan_thread_created_once_across_polls():
+    """폴이 나뉘어 같은 task 가 두 번 와도 orphan 스레드는 1개(상태 캐시)."""
+    st = {"requests": {}, "questions": {}, "result_offsets": {}, "replied_results": [],
+          "result_msgs": {}, "result_threads": {}, "orphan_threads": {}, "channel_id": "PARENT"}
+    threads1, _p1, st = _run_reply(
+        st, [{"task_id": "req-appchat-3", "status": "done", "summary": "1"}], 1_800_000_000)
+    st["result_offsets"] = {}
+    threads2, _p2, st = _run_reply(
+        st, [{"task_id": "req-appchat-3", "status": "done", "summary": "2"}], 1_800_000_100)
+    check("⑦ first poll created thread", 1, len(threads1))
+    check("⑦ second poll reused (no new thread)", 0, len(threads2))
+
+
 test_thread_fallback_message_gone()
 test_thread_fallback_no_duplicate_on_retry_within_gone()
 test_ack_posts_confirm_then_archives()
@@ -392,6 +483,10 @@ test_ack_confirm_ok_archive_fail_keeps_ack_confirmed()
 test_cached_thread_transient_failure_no_duplicate()
 test_cached_thread_404_creates_new()
 test_fallback_seeds_watermark()
+test_orphan_result_posts_to_fallback_thread()
+test_orphan_same_task_three_results_one_thread()
+test_test_prefix_results_still_dropped()
+test_orphan_thread_created_once_across_polls()
 
 print("----")
 print(f"RESULT: pass={pass_n} fail={fail_n}")
