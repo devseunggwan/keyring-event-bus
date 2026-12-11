@@ -169,19 +169,29 @@ def _iter_lines(path: str):
 
 
 def dispatched_ids() -> set[str]:
-    """이미 배분된 task_id 집합. dispatched.jsonl 과 회전본(.1)을 함께 읽어
-    회전 이후에도 이미 배분된 작업을 다시 알리지 않는다."""
-    ids = set()
-    for path in (DISPATCHED + ".1", DISPATCHED):
-        for line in _iter_lines(path):
-            try:
-                r = json.loads(line)
-            except Exception:
-                continue
-            tid = r.get("task_id")
-            if tid:
-                ids.add(tid)
-    return ids
+    """이미 배분된 task_id 집합. 정본은 keyring.db(tasks), 전환 중에는 legacy
+    dispatched.jsonl(+회전본)도 합친다. 테스트가 DISPATCH_DISPATCHED_FILE 로 파일을
+    명시하면 그 파일만 읽는다."""
+    import state_db
+    if os.environ.get("DISPATCH_DISPATCHED_FILE"):
+        ids = set()
+        for path in (DISPATCHED + ".1", DISPATCHED):
+            for line in _iter_lines(path):
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                tid = r.get("task_id")
+                if tid:
+                    ids.add(tid)
+        return ids
+    conn = state_db.init_db(path=os.path.join(STATE, "keyring.db"))
+    try:
+        return state_db.dispatched_ids(conn) | {r.get("task_id")
+                                                for r in state_db.legacy_jsonl(DISPATCHED)
+                                                if r.get("task_id")}
+    finally:
+        conn.close()
 
 
 def main() -> int:

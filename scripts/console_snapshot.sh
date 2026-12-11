@@ -44,7 +44,10 @@ recent_results="$("$ROOT/scripts/consume_all.sh" orchestration.results 2>/dev/nu
 [[ -z "$recent_results" || "$recent_results" == "null" ]] && recent_results='[]'
 
 # --- 열린 결정 질문(브리지 상태의 questions 중 미답) ---
-open_questions="$(jq -c '[.questions[]? | select(.answered != true)]' "$STATE/discord_bridge.json" 2>/dev/null || echo '[]')"
+# 정본은 keyring.db 의 bridge_state(json) 이다. DB 가 없으면 legacy JSON 으로 폴백.
+open_questions="$(sqlite3 "$STATE/keyring.db" "SELECT json FROM bridge_state WHERE name='bridge'" 2>/dev/null \
+  | jq -c '[.questions[]? | select(.answered != true)]' 2>/dev/null \
+  || jq -c '[.questions[]? | select(.answered != true)]' "$STATE/discord_bridge.json" 2>/dev/null || echo '[]')"
 [[ -z "$open_questions" || "$open_questions" == "null" ]] && open_questions='[]'
 
 # --- 빈 세션 의심(created 후 dispatched 없음): empty_session_scan 을 한 번 돌려 최신화 ---

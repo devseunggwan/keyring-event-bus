@@ -178,21 +178,34 @@ def consume_new(offsets_path: str) -> list[dict]:
 
 
 def build_dispatch_index() -> tuple[dict, dict]:
-    """dispatched.jsonl → (task_id→최신 레코드, chat_id→[task_id...]).
+    """dispatched 정본 → (task_id→최신 레코드, chat_id→[task_id...]).
+
+    정본은 keyring.db(tasks). 전환 중에는 legacy dispatched.jsonl 도 합친다.
+    테스트가 CHAT_REAPER_DISPATCHED_FILE 로 파일을 명시하면 그 파일만 읽는다.
 
     같은 task 가 여러 줄(재기록·종료 기록)이면 나중 줄이 이긴다.
     chat→task 색인에는 test 접두 task 와 placeholder chat 은 넣지 않는다
     (test task 가 다른 채팅을 held 로 만들면 오탐이 된다).
     """
-    task_to_rec: dict[str, dict] = {}
-    for line in _iter_lines(DISPATCHED):
+    import state_db
+    if os.environ.get("CHAT_REAPER_DISPATCHED_FILE"):
+        task_to_rec: dict[str, dict] = {}
+        for line in _iter_lines(DISPATCHED):
+            try:
+                r = json.loads(line)
+            except Exception:
+                continue
+            tid = r.get("task_id")
+            if tid:
+                task_to_rec[tid] = r  # 나중 레코드가 이긴다
+    else:
+        conn = state_db.init_db(path=os.path.join(STATE, "keyring.db"))
         try:
-            r = json.loads(line)
-        except Exception:
-            continue
-        tid = r.get("task_id")
-        if tid:
-            task_to_rec[tid] = r  # 나중 레코드가 이긴다
+            merged = state_db.dispatched_merged_with_legacy(conn, DISPATCHED)
+        finally:
+            conn.close()
+        task_to_rec = {tid: {k: v for k, v in rec.items() if not k.startswith("_")}
+                       for tid, rec in merged.items()}
 
     chat_to_tasks: dict[str, list[str]] = {}
     for tid, r in task_to_rec.items():

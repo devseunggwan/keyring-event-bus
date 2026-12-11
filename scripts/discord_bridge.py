@@ -44,6 +44,7 @@ def _bus_root() -> str:
 
 ROOT = _bus_root()
 STATE_PATH = os.path.join(ROOT, "state", "discord_bridge.json")
+DB_PATH = os.path.join(ROOT, "state", "keyring.db")
 OVERDUE_PATH = os.path.join(ROOT, "state", "decision_overdue.jsonl")
 BROKERS = os.environ.get("RPK_BROKERS", "127.0.0.1:9092")
 REQ_TOPIC = "orchestration.decision_requests"
@@ -160,11 +161,28 @@ def _post_with_retry(path: str, body: dict) -> tuple[int, dict | list | None, bo
 # ---------------------------------------------------------------- state
 
 def load_state() -> dict:
+    """브리지 상태를 읽는다.
+
+    정본은 keyring.db 의 bridge_state 한 행(원자 저장). DB 에 아직 없으면(첫 실행/마이그
+    전) legacy discord_bridge.json 에서 읽어 초기값으로 쓴다 — 이때는 저장 전까지 파일은
+    건드리지 않는다(save_state 가 DB 로만 쓴다).
+    """
+    import state_db
+    s = None
     try:
-        with open(STATE_PATH) as f:
-            s = json.load(f)
+        conn = state_db.init_db(path=DB_PATH)
+        try:
+            s = state_db.load_bridge_state(conn)
+        finally:
+            conn.close()
     except Exception:
-        s = {}
+        s = None
+    if s is None:
+        try:
+            with open(STATE_PATH) as f:
+                s = json.load(f)
+        except Exception:
+            s = {}
     s.setdefault("seq", 0)
     s.setdefault("questions", {})
     s.setdefault("channel_id", None)
@@ -195,12 +213,18 @@ def rotate_log() -> None:
 
 
 def save_state(s: dict) -> None:
+    """브리지 상태를 DB 의 bridge_state 한 행에 원자 저장한다.
+
+    186KB JSON 을 매번 통째로 덮어쓰던 것을 단일 트랜잭션 upsert 로 바꾼다. 저장이
+    실패하면 예외를 올려 호출부가 알 수 있게 한다(조용한 유실 방지).
+    """
+    import state_db
     with STATE_LOCK:
-        os.makedirs(os.path.dirname(STATE_PATH), exist_ok=True)
-        tmp = STATE_PATH + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(s, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, STATE_PATH)
+        conn = state_db.init_db(path=DB_PATH)
+        try:
+            state_db.save_bridge_state(conn, s)
+        finally:
+            conn.close()
 
 
 # ---------------------------------------------------------------- kafka

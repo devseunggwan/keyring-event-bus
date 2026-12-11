@@ -114,16 +114,18 @@ def _iter_lines(path: str):
 
 
 def dispatched_pairs() -> set:
-    """dispatched.jsonl(+회전본 .1) 에 기록된 (task_id, chat_id) 쌍(구 기록 교차검증용)."""
+    """dispatched 정본에서 (task_id, chat_id) 쌍. 정본은 keyring.db(tasks),
+    전환 중에는 legacy dispatched.jsonl 도 합친다."""
+    import state_db
     s = set()
-    for path in (DISPATCHED + ".1", DISPATCHED):
-        for line in _iter_lines(path):
-            try:
-                r = json.loads(line)
-            except Exception:
-                continue
-            if r.get("chat_id"):
-                s.add((r.get("task_id"), r.get("chat_id")))
+    conn = state_db.init_db(path=os.path.join(STATE, "keyring.db"))
+    try:
+        merged = state_db.dispatched_merged_with_legacy(conn, DISPATCHED)
+    finally:
+        conn.close()
+    for tid, r in merged.items():
+        if r.get("chat_id"):
+            s.add((tid, r.get("chat_id")))
     return s
 
 
