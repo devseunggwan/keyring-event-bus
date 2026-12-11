@@ -184,38 +184,49 @@ def _iter_lines(path):
 
 
 def load_dispatched():
-    """dispatched.jsonl(+회전본)에서 task_id → 병합 레코드.
+    """dispatched 정본 → task_id → 병합 레코드.
+
+    정본은 keyring.db(tasks)이고, 전환 중에는 legacy dispatched.jsonl 도 합쳐 읽는다.
+    단 테스트가 MISSING_RESULT_DISPATCHED_FILE 로 파일을 명시하면 그 파일만 읽는다
+    (파일 입력 회귀 테스트가 DB 와 무관하게 돌게).
 
     같은 task_id 가 여러 줄일 수 있다(초기 배분 기록은 status 가 없고, 뒤에
     종료 status 를 담은 줄이 추가된다). 필드는 나중 줄이 이기되, **status 는
     마지막 '비어있지 않은' 값**을 채택한다. status 가 한 번도 없었으면 None 으로
     두고 `_status_seen=False` 로 표시해, 판정 로직이 '미종료'로 단정하지 않게 한다.
     """
-    merged = {}
-    for line in _iter_lines(DISPATCHED):
-        try:
-            r = json.loads(line)
-        except Exception:
-            continue
-        tid = r.get("task_id")
-        if not tid:
-            continue
-        cur = merged.get(tid)
-        if cur is None:
-            cur = {"_status_seen": False}
-            merged[tid] = cur
-        # 필드 병합: 나중 줄이 이긴다(단 status 는 아래에서 특별 처리).
-        for k, v in r.items():
-            if k == "status":
+    import state_db
+    if os.environ.get("MISSING_RESULT_DISPATCHED_FILE"):
+        # 파일 명시(테스트): 그 파일(+회전본)만 읽는다.
+        merged = {}
+        for line in _iter_lines(DISPATCHED):
+            try:
+                r = json.loads(line)
+            except Exception:
                 continue
-            cur[k] = v
-        st = r.get("status")
-        if st is not None and str(st).strip() != "":
-            cur["status"] = st
-            cur["_status_seen"] = True
-        # status 가 비어있는 줄이어도 기존에 본 status 는 유지한다.
-        cur.setdefault("status", None)
-    return merged
+            tid = r.get("task_id")
+            if not tid:
+                continue
+            cur = merged.get(tid)
+            if cur is None:
+                cur = {"_status_seen": False}
+                merged[tid] = cur
+            for k, v in r.items():
+                if k == "status":
+                    continue
+                cur[k] = v
+            st = r.get("status")
+            if st is not None and str(st).strip() != "":
+                cur["status"] = st
+                cur["_status_seen"] = True
+            cur.setdefault("status", None)
+        return merged
+    # 정본: DB ∪ legacy dispatched.jsonl.
+    conn = state_db.init_db(path=os.path.join(STATE_DIR, "keyring.db"))
+    try:
+        return state_db.dispatched_merged_with_legacy(conn, DISPATCHED)
+    finally:
+        conn.close()
 
 
 def _result_ids_from_records(records):

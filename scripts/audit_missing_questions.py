@@ -287,8 +287,20 @@ def main() -> int:
             continue
         note_request_id(have_q, v.get("task_id"), v.get("request_id") or "")
 
-    # (나) 브리지 상태 파일의 questions 키 — 자동 발행분은 여기에만 남는다.
-    bridge = load(os.path.join(STATE, "discord_bridge.json"), {})
+    # (나) 브리지 상태의 questions 키 — 자동 발행분은 여기에만 남는다.
+    #     정본은 keyring.db 의 bridge_state(json), 없으면 legacy JSON 폴백.
+    bridge = {}
+    try:
+        import sqlite3
+        conn = sqlite3.connect(os.path.join(STATE, "keyring.db"))
+        row = conn.execute("SELECT json FROM bridge_state WHERE name='bridge'").fetchone()
+        conn.close()
+        if row and row[0]:
+            bridge = json.loads(row[0])
+    except Exception:
+        bridge = {}
+    if not bridge:
+        bridge = load(os.path.join(STATE, "discord_bridge.json"), {})
     have_q |= bridge_question_task_ids(bridge)
 
     # 2) 새 결과를 검사

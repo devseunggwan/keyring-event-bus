@@ -18,16 +18,20 @@ TROOT="$TMP/troot"
 mkdir -p "$TROOT/state"
 ln -s "$ROOT/scripts" "$TROOT/scripts"
 
-# 1) --verified 기록 → dispatched.jsonl 한 줄에 status:"dispatched" 가 있어야 한다.
+# 1) --verified 기록 → tasks 테이블에 status:"dispatched" 가 있어야 한다.
 KEYRING_BUS_ROOT="$TROOT" python3 "$RECORD" --verified task-status-1 chat-status-1 >/dev/null 2>&1 || true
-ROW="$TROOT/state/dispatched.jsonl"
-STATUS="$(jq -r 'select(.task_id=="task-status-1") | .status' "$ROW" 2>/dev/null | head -1)"
+DB="$TROOT/state/keyring.db"
+STATUS="$(sqlite3 "$DB" "SELECT status FROM tasks WHERE task_id='task-status-1'" 2>/dev/null | head -1)"
 check "record_dispatch 가 status=dispatched 기록" "dispatched" "$STATUS"
+
+# 이후 scan 테스트용 jsonl 을 DB 레코드로부터 만든다(scan 은 파일 입력 모드로 돈다).
+ROW="$TROOT/state/dispatched.jsonl"
+sqlite3 "$DB" "SELECT json_object('task_id',task_id,'chat_id',chat_id,'status',status,'dispatched_at',dispatched_at,'verified',json('true')) FROM tasks WHERE task_id='task-status-1'" > "$ROW" 2>/dev/null
 
 # 2) --verified 없이 부르면 기록하지 않고 거부(exit 3).
 KEYRING_BUS_ROOT="$TROOT" python3 "$RECORD" task-status-2 chat-status-2 >/dev/null 2>&1
 check "unverified → exit 3" "3" "$?"
-N2="$(grep -c 'task-status-2' "$ROW" 2>/dev/null || true)"
+N2="$(sqlite3 "$DB" "SELECT COUNT(*) FROM tasks WHERE task_id='task-status-2'" 2>/dev/null || true)"
 N2="${N2:-0}"
 check "unverified → 미기록" "0" "$N2"
 
@@ -37,7 +41,7 @@ SD="$TMP/sd"; mkdir -p "$SD"
 # '지금'을 레코드의 dispatched_at + 1시간으로 잡는다. 고정 날짜를 쓰면 그 날짜가
 # 실제 오늘보다 과거가 되는 순간 나이가 음수가 되어(age < grace) 적발되지 않는다.
 # 테스트가 달력에 의존하지 않도록 레코드에서 시각을 읽어 상대값으로 만든다.
-DISPATCHED_AT="$(jq -r 'select(.task_id=="task-status-1") | .dispatched_at' "$ROW" 2>/dev/null | head -1)"
+DISPATCHED_AT="$(sqlite3 "$DB" "SELECT dispatched_at FROM tasks WHERE task_id='task-status-1'" 2>/dev/null | head -1)"
 NOW_PLUS_1H="$(python3 - "$DISPATCHED_AT" <<'PYEOF'
 import sys
 from datetime import datetime, timedelta

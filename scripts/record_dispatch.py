@@ -48,6 +48,11 @@ BROKERS = os.environ.get("RPK_BROKERS", "127.0.0.1:9092")
 KST = timezone(timedelta(hours=9))
 LOCK = os.path.join(STATE, ".dispatched.lock")
 
+# 상태 저장소는 DB(keyring.db)가 정본이다(승관님 2026-12-12). 전환 중에는 DB 에 쓰고,
+# reader 들은 DB ∪ legacy dispatched.jsonl 을 합쳐 읽어 옛 줄을 놓치지 않는다.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import state_db  # noqa: E402
+
 
 def emit_chat_event(task_id: str, event: str, chat_id: str, note: str = "") -> bool:
     """chat_events 발행. 성공하면 True, 실패하면 False(호출자가 재시도/실패 보고)."""
@@ -59,23 +64,23 @@ def emit_chat_event(task_id: str, event: str, chat_id: str, note: str = "") -> b
     return p.returncode == 0
 
 
+def _db_conn():
+    return state_db.init_db(path=os.path.join(STATE, "keyring.db"))
+
+
 def already_dispatched(task_id: str, chat_id: str) -> bool:
+    """이 task/chat 이 이미 '활성'으로 배분됐는지. DB tasks ∪ legacy dispatched.jsonl 로 판정."""
+    conn = _db_conn()
     try:
-        with open(DISPATCHED) as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    r = json.loads(line)
-                except Exception:
-                    continue
-                if r.get("task_id") == task_id and r.get("chat_id") == chat_id \
-                        and not is_closed_status(r.get("status")):
-                    return True
-    except FileNotFoundError:
-        pass
-    return False
+        merged = state_db.dispatched_merged_with_legacy(conn, DISPATCHED)
+    finally:
+        conn.close()
+    rec = merged.get(task_id)
+    if rec is None:
+        return False
+    if rec.get("chat_id") != chat_id:
+        return False
+    return not is_closed_status(rec.get("status"))
 
 
 def main() -> int:
@@ -151,24 +156,13 @@ def main() -> int:
     if note:
         entry["note"] = note
 
-    # append 는 원자적(단일 write < PIPE_BUF)이지만, 회전과 경합하지 않게 best-effort 락.
+    # DB(tasks)에 기록한다 — dispatched.jsonl 은 더 이상 쓰지 않는다(reader 는 DB∪legacy 로 읽음).
+    # 이전 호출에서 chat_event 발행이 실패했더라도, 행은 DB 에 남으므로 아래 'already' 경로가 재발행한다.
+    conn = _db_conn()
     try:
-        import fcntl
-        lf = open(LOCK, "w")
-        fcntl.flock(lf, fcntl.LOCK_EX)
-    except Exception:
-        lf = None
-    try:
-        with open(DISPATCHED, "a") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        state_db.upsert_task(conn, entry)
     finally:
-        if lf is not None:
-            try:
-                import fcntl
-                fcntl.flock(lf, fcntl.LOCK_UN)
-                lf.close()
-            except Exception:
-                pass
+        conn.close()
 
     # 행을 먼저 남기고 이벤트를 발행한다. 이벤트 발행이 실패하면 실패로 보고해,
     # 다음 호출이 'already' 경로에서 이벤트를 재발행하게 한다(행 중복 없이).

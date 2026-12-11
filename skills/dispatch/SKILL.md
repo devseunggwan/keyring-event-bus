@@ -98,8 +98,13 @@ The renderer emits, in order:
   시스템 지침을 따른다." A persona never replaces the system prompt, `SOUL.md`
   or `IDENTITY.md`; it only sets role and output contract (never tone).
 - the base brief: `task_id`, `chat_id`, lane, the goal, the result command
-  (`scripts/router.sh publish-result '{"task_id":"<id>","status":"done","summary":"<one line>","chat_id":"<chat_id>"}'`),
-  and the rule that a user decision goes out through `scripts/router.sh ask '<json>'`, never as a chat question.
+  (`scripts/router.sh publish-result '{"task_id":"<id>","status":"done","summary":"<one line>","chat_id":"<chat_id>","decisions":[]}'`),
+  and the rule that a user decision goes into the result's `decisions[]` array
+  (one element per decision; the bridge posts each as its own Discord thread) —
+  never inside `summary`, never as a chat question. Every decision element must
+  carry `options`; an options-less question's answer arrives as free text and
+  cannot be consumed as a decision. (Legacy `scripts/router.sh ask '<json>'`
+  still works but new decisions use `decisions[]`.)
 
 The persona is a **closed vocabulary**: only ids in `conf/personas.json` are
 honoured. An unknown id prints a warning to stderr and the brief renders
