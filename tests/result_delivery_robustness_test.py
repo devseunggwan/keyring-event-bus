@@ -315,7 +315,7 @@ class _SweepB:
         self.state = state
         self.ingested = []
     _recent_thread_messages = db.Bridge._recent_thread_messages
-    _recent_channel_messages = db.Bridge._recent_channel_messages
+    _sweep_parent_channel = db.Bridge._sweep_parent_channel
     sweep_channel = db.Bridge.sweep_channel
     def _ingest(self, ch, mid, text):
         self.ingested.append(mid)
@@ -390,72 +390,140 @@ finally:
     restore()
 check("#9 캐시 eviction 후에도 u2 재발행 없음(seen_here)", 0, len([m for m in bS9.ingested if m == "u2"]))
 
-# ---------------------------------------------------------------- PR #28 리뷰 Major:
-# 부모 채널에 결과가 20건 넘게 쌓여도, 게이트웨이가 놓친 사용자 요청이 복구 스캔에서 발견된다.
-# (예전엔 최신 20개만 읽어, 짧은 결과 20건이 창을 채우면 그 아래 놓친 요청이 가려졌다.)
-# _recent_channel_messages 가 watermark 까지 before 페이징해 회수하는지 검증한다.
+# ---------------------------------------------------------------- PR #28 리뷰 Major 재수정:
+# 부모 채널 복구 스캔이 "중단·재개·중복 없이 모든 메시지를 정확히 한 번씩" 본다.
 class _ChanB:
-    def __init__(self, state):
+    def __init__(self, state, fail_ids=None):
         self.state = state
         self.ingested = []
-    _recent_channel_messages = db.Bridge._recent_channel_messages
+        self.fail_ids = set(fail_ids or [])  # 발행 실패를 흉내낼 id
+    _sweep_parent_channel = db.Bridge._sweep_parent_channel
     sweep_channel = db.Bridge.sweep_channel
     def _ingest(self, ch, mid, text):
+        if mid in self.fail_ids:
+            return False
         self.ingested.append(mid)
         return True
     def _ingest_thread(self, ch, mid, text):
         return True
 
 
-# 사용자 요청 1건(놓친 것)이 오래된 쪽에 있고, 그 뒤로 결과(봇) 20건이 부모 채널을 채운 상황.
-# watermark = "100" 은 그 이전(<=100)은 이미 봤다는 뜻. 놓친 요청 id "150" 은 watermark 위,
-# 결과 20건 id "151".."170" 이 그 위에 쌓였다. 최신 20개(limit=20)만 보면 151~170 만 보이고
-# 150 은 창 밖으로 밀린다. 페이지네이션은 before 로 내려가 150 까지 회수해야 한다.
-_missed = {"id": "150", "author": {"id": "1111"}, "content": "놓친 요청"}
-_bot_results = [{"id": str(151 + i), "author": {"id": "9999", "bot": True},
-                 "content": ""} for i in range(20)]
-# API: 최신 페이지(limit=20, before 없음)는 결과 20건, before=151 이면 150 이 나온다.
-def _chan_api(method, path, body=None):
-    if method == "GET" and "/channels/PARENT/threads/active" in path:
-        return 200, {"threads": []}
-    if method == "GET" and "/channels/PARENT/messages" in path:
-        # 실제 Discord 는 **최신순(newest-first)** 으로 준다.
-        if "before=" in path:
-            return 200, [_missed]  # 150 이하 → 여기서 watermark(100)에 닿음
-        return 200, list(reversed(_bot_results))  # 최신 20개(170..151)는 전부 봇 결과
-    return 200, {}
+def _chan_api_factory(msgs_newest_first, by_before=None):
+    """부모 채널 메시지 GET 을 실제 Discord 처럼 흉내.
 
-bCh = _ChanB({"channel_id": "PARENT",
-              "parent_sweep_watermark": {"PARENT": "100"},
-              "seen_messages": [], "result_threads": {}, "questions": {}})
-db.api = _chan_api
+    msgs_newest_first: 최신순 전체 메시지. `before=X` 면 X 보다 작은 id 들을 최신순으로
+    PARENT_SWEEP_PAGE_LIMIT 개 돌려준다(슬라이스). by_before 로 특정 before 를 덮어쓸 수 있다.
+    """
+    order = sorted(msgs_newest_first, key=lambda m: int(m["id"]), reverse=True)  # 최신순
+    lim = db.PARENT_SWEEP_PAGE_LIMIT
+
+    def _api(method, path, body=None):
+        if method == "GET" and "/threads/active" in path:
+            return 200, {"threads": []}
+        if method == "GET" and "/messages" in path:
+            if "before=" in path:
+                b = path.split("before=")[1].split("&")[0]
+                if by_before is not None and b in by_before:
+                    return 200, by_before[b]
+                older = [m for m in order if int(m["id"]) < int(b)]
+                return 200, older[:lim]
+            return 200, order[:lim]
+        return 200, {}
+    return _api
+
+
+def _usr(mid):
+    return {"id": mid, "author": {"id": "1111"}, "content": f"req {mid}"}
+
+
+def _bot(mid):
+    return {"id": mid, "author": {"id": "9999", "bot": True}, "content": ""}
+
+
+# (A) 페이지 한도에 걸린 뒤 다음 폴에서 이어서 스캔되어 놓친 요청이 발견된다 (리뷰 Major 1).
+# watermark=100, 놓친 요청 101, 그 뒤 봇 200개(102..301). 10페이지(20개)=200개만 담기므로
+# 1폴은 102..301 만 보고 101 은 못 본다. 커서를 보존해 2폴에서 101 까지 이어 읽어야 한다.
+all_msgs = [_bot(str(102 + i)) for i in range(200)] + [_usr("101")]  # 102..301 봇 + 101 사용자
+# by_before 없이 슬라이스로: 10페이지(20개)=200개면 102..301 만 담기고 101 은 11페이지째.
+bA = _ChanB({"channel_id": "PARENT",
+             "parent_sweep_watermark": {"PARENT": "100"},
+             "seen_messages": [], "result_threads": {}, "questions": {}})
+db.api = _chan_api_factory(all_msgs)
 db.save_state = lambda s: None
 try:
-    bCh.sweep_channel()
+    bA.sweep_channel()  # 1폴: 10페이지 소진, 101 못 봄
+    first_ingest = list(bA.ingested)
+    # 커서·상한·워터마크 보존 확인
+    cur = (bA.state.get("parent_sweep_cursor") or {}).get("PARENT")
+    up = (bA.state.get("parent_sweep_upper") or {}).get("PARENT")
+    wm1 = (bA.state.get("parent_sweep_watermark") or {}).get("PARENT")
+    bA.sweep_channel()  # 2폴: 커서에서 재개 → 101 발견
 finally:
     restore()
-check("PR28 놓친 요청이 20건 결과 너머에서 발견됨", ["150"], bCh.ingested)
-check("PR28 워터마크 전진(가장 최신 id)", "170",
-      (bCh.state.get("parent_sweep_watermark") or {}).get("PARENT"))
+check("PR28-A 1폴은 101 못 봄(페이지 한도)", True, "101" not in first_ingest)
+check("PR28-A 1폴 후 커서 보존됨", True, bool(cur))
+check("PR28-A 1폴 후 워터마크 미전진", "100", wm1)
+check("PR28-A 2폴에서 이어서 101 발견", True, "101" in bA.ingested)
+check("PR28-A 완료 후 워터마크 전진(상한)", "301",
+      (bA.state.get("parent_sweep_watermark") or {}).get("PARENT"))
 
-# 페이지 상한/오류로 못 덮으면 워터마크를 보존해 다음 폴에서 이어 덮는다.
-bCh2 = _ChanB({"channel_id": "PARENT",
-               "parent_sweep_watermark": {"PARENT": "100"},
-               "seen_messages": [], "result_threads": {}, "questions": {}})
-def _chan_api_err(method, path, body=None):
-    if method == "GET" and "/channels/PARENT/threads/active" in path:
-        return 200, {"threads": []}
-    if method == "GET" and "/channels/PARENT/messages" in path:
-        return 500, {}  # 모든 페이지 오류 → complete=False
-    return 200, {}
-db.api = _chan_api_err
+# (B) 빈 채널에서 첫 요청을 놓쳐도 다음 폴에서 발견된다 (리뷰 Minor 2).
+# 첫 스캔에서 채널이 비었으면 "0" 센티넬을 저장. 다음 폴에 첫 요청 U 가 오면 기준선으로
+# 흡수되지 않고 발행돼야 한다.
+bB = _ChanB({"channel_id": "PARENT", "seen_messages": [],
+             "result_threads": {}, "questions": {}})
+# 1폴: 채널 비었음(limit=1 → [])
+db.api = _chan_api_factory([])
 db.save_state = lambda s: None
 try:
-    bCh2.sweep_channel()
+    bB.sweep_channel()
+    wmB = (bB.state.get("parent_sweep_watermark") or {}).get("PARENT")
 finally:
     restore()
-check("PR28 오류 시 워터마크 보존", "100",
-      (bCh2.state.get("parent_sweep_watermark") or {}).get("PARENT"))
+check("PR28-B 빈 채널 init 마커 0", "0", wmB)
+# 2폴: 첫 요청 U(id 500) 등장. 상한 없음 → 상한=500 으로 스캔, 워터마크 0 위라 발행.
+bB.state.setdefault("seen_messages", [])
+db.api = _chan_api_factory([_usr("500")], {"500": []})
+db.save_state = lambda s: None
+try:
+    bB.sweep_channel()
+finally:
+    restore()
+check("PR28-B 빈 채널 후 첫 요청 발견", True, "500" in bB.ingested)
+
+# (C) 발행 실패 + 캐시 축출 상황에서도 중복 발행 없이 재시도된다 (리뷰 Minor 3).
+# 요청 101 실패, 102 성공 → 워터마크 100 유지, accepted 에 102 보존. seen_messages 가
+# 비워져도(축출 흉내) 102 는 accepted 로 재발행 안 됨, 101 은 재시도돼 성공.
+bC = _ChanB({"channel_id": "PARENT",
+             "parent_sweep_watermark": {"PARENT": "100"},
+             "seen_messages": [], "result_threads": {}, "questions": {}},
+            fail_ids={"101"})
+# 페이지: 최신순 102(성공 예정), 101(실패 예정). before 없음 → [102,101] 최신순.
+page1 = [_usr("102"), _usr("101")]
+db.api = _chan_api_factory(page1, {"102": []})
+db.save_state = lambda s: None
+try:
+    bC.sweep_channel()  # 1폴: 102 성공, 101 실패 → 같은 페이지 재개 대기
+finally:
+    restore()
+check("PR28-C 1폴 102 성공 발행", True, "102" in bC.ingested)
+check("PR28-C 1폴 101 미발행", False, "101" in bC.ingested)
+check("PR28-C accepted 에 102 보존", True,
+      "102" in ((bC.state.get("parent_sweep_accepted") or {}).get("PARENT") or []))
+check("PR28-C 워터마크 미전진(실패)", "100",
+      (bC.state.get("parent_sweep_watermark") or {}).get("PARENT"))
+# seen_messages 축출 흉내 + 101 이 이제 성공.
+bC.state["seen_messages"] = []
+bC.fail_ids = set()  # 101 이제 성공
+bC.ingested = []
+db.api = _chan_api_factory(page1, {"102": []})
+db.save_state = lambda s: None
+try:
+    bC.sweep_channel()  # 2폴: 102 는 accepted 로 스킵, 101 재시도 성공
+finally:
+    restore()
+check("PR28-C 2폴 102 중복 발행 안 함", False, "102" in bC.ingested)
+check("PR28-C 2폴 101 재시도 성공", True, "101" in bC.ingested)
 
 print("----")
 print(f"RESULT: pass={pass_n} fail={fail_n}")

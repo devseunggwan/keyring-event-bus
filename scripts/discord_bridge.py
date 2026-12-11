@@ -63,6 +63,7 @@ CHANNEL_KEEP_SECS = 86400       # 봇 메시지 보존 기간 (24시간)
 SWEEP_MAX_DELETE = 50           # 한 번 청소에서 지울 최대 개수 (레이트리밋 방지)
 PARENT_SWEEP_MAX_PAGES = 10     # 부모 채널 복구 스캔 한 폴당 최대 페이지(레이트리밋 방지)
 PARENT_SWEEP_PAGE_LIMIT = 20    # 부모 채널 복구 스캔 페이지당 메시지 수
+PARENT_SWEEP_MAX_RETRY = 5       # 발행 실패 메시지 재시도 상한(영구 실패가 스캔을 막지 않게)
 
 # ---- 결정 질문 맥락 라벨 (요청 본문에서 뽑아 v2 필드로 싣는다)
 CONTEXT_LABELS = {
@@ -2464,108 +2465,159 @@ class Bridge:
         collected.reverse()  # 오래된 것부터 처리하도록(여기서 딱 한 번)
         return collected, complete
 
-    def _recent_channel_messages(self, ch: str) -> tuple[list[dict], bool]:
-        """부모 채널의 최근 메시지를 복구 지점(watermark)까지 거꾸로 페이징해 모은다.
+    def _sweep_parent_channel(self, ch: str) -> None:
+        """부모 채널에서 게이트웨이가 놓친 사용자 요청을 회수한다(복구 스캔).
 
-        일반 요청 결과를 부모 채널로 직접 올리면서, 짧은 결과가 여럿 쌓이면 최신 20개
-        창이 결과로 가득 차 게이트웨이가 놓친 사용자 요청이 스캔에서 가려질 수 있다
-        (PR #28 리뷰 Major). 그래서 최신 N개만 보지 않고, 마지막으로 회수한 지점
-        (`parent_sweep_watermark`)에 닿을 때까지 `before` 로 거꾸로 읽는다.
+        일반 요청 결과를 부모 채널로 직접 올리면서, 짧은 결과가 여럿 쌓이면 최신 창이
+        결과로 가득 차 게이트웨이가 놓친 요청이 가려진다(PR #28 리뷰 Major). 그래서
+        이전 복구 지점(watermark)까지 `before` 로 거꾸로 페이징해 회수하되, 진행 상태를
+        durable 하게 저장해 **중단·재개·중복 없이** 모든 메시지를 정확히 한 번씩 본다.
 
-        반환: (messages_oldest_first, complete).
-          complete=True  = 이전 워터마크(또는 채널 시작)까지 빠짐없이 덮었다 → 워터마크 전진 가능.
-          complete=False = HTTP 오류·페이지 상한으로 중간에 멈춤 → 워터마크 보존(다음 폴에서 이어 덮음).
+        채널별 durable 상태(state 파일에 저장):
+          - parent_sweep_watermark[ch] : 이 id 이하(<=)는 처리 완료(커밋된 하한).
+          - parent_sweep_upper[ch]     : 진행 중 스캔의 상한(스캔 시작 시점 최신 id, 고정).
+          - parent_sweep_cursor[ch]    : 다음 페이지 `before`(내려갈 커서). 없으면 상한부터.
+          - parent_sweep_accepted[ch]  : 이번 스캔에서 발행(수락)한 id — 재읽기 시 중복 발행 방지.
+          - parent_sweep_failcount[ch] : id별 발행 실패 횟수 — 영구 실패가 스캔을 막지 않게.
 
-        워터마크는 여기서 전진시키지 않는다 — 수집이 **성공한 뒤** 호출자(sweep_channel)가
-        전진시킨다. 재발행 방지는 durable `seen_messages` 로 한다.
+        워터마크는 스캔이 상한부터 하한(또는 채널 끝)까지 끝까지 읽고 발행이 모두 성공한
+        뒤에만 상한으로 전진한다. 중간에 페이지 상한/오류/발행 실패로 멈추면 커서·상한·
+        accepted 를 보존해 다음 폴에서 **멈춘 지점부터** 이어 간다.
         """
-        watermarks = self.state.setdefault("parent_sweep_watermark", {})
-        wm = watermarks.get(ch)  # 이 id 이하(<=)는 이미 봤다.
-        collected: list[dict] = []
-        before = None
-        pages = 0
-        reached = False
-        complete = False
-        # 첫 스캔(워터마크 없음): 히스토리를 통째로 훑어 과거 사용자 글을 재발행하지 않도록,
-        # 최신 메시지 1개로 안전한 복구 경계만 세운다(지금부터 앞으로만 회수).
-        if not wm:
+        wm = self.state.setdefault("parent_sweep_watermark", {}).get(ch)
+        upper = self.state.setdefault("parent_sweep_upper", {}).get(ch)
+        cursor = self.state.setdefault("parent_sweep_cursor", {}).get(ch)
+        acc_store = self.state.setdefault("parent_sweep_accepted", {})
+        fc_store = self.state.setdefault("parent_sweep_failcount", {})
+        acc = set(acc_store.get(ch) or [])
+        fc = dict(fc_store.get(ch) or {})
+
+        # 첫 스캔(워터마크 없음): 히스토리를 통째로 훑어 과거 글을 재발행하지 않도록
+        # 최신 메시지 1개로 기준선만 세운다. **빈 채널이면 "0" 센티넬**을 저장해, 이후 첫
+        # 요청이 들어와도 다음 폴이 그것을 기준선으로 삼아 스킵하지 않게 한다(리뷰 Minor 2).
+        if wm is None and upper is None:
             tc, first = api("GET", f"/channels/{ch}/messages?limit=1")
-            if tc == 200 and isinstance(first, list) and first:
-                return [{"id": first[0].get("id"), "_baseline": True}], True
-            return [], False
+            if tc != 200 or not isinstance(first, list):
+                return  # 못 읽음 → 다음 폴 재시도
+            if first:
+                self.state["parent_sweep_watermark"][ch] = first[0].get("id")
+                save_state(self.state)
+                print(f"sweep channel {ch}: baseline watermark set to {first[0].get('id')} (no history ingest)", flush=True)
+            else:
+                self.state["parent_sweep_watermark"][ch] = "0"
+                save_state(self.state)
+                print(f"sweep channel {ch}: empty channel init marker set to 0 (first request recovered next poll)", flush=True)
+            return
+
+        # 스캔 시작: 상한을 지금 최신으로 **고정**한다(스캔 중 새로 오는 글은 다음 스캔 몫).
+        if upper is None:
+            tc, first = api("GET", f"/channels/{ch}/messages?limit=1")
+            if tc != 200 or not isinstance(first, list):
+                return
+            if not first:
+                return  # 채널 비었음 — 할 것 없음
+            upper = first[0].get("id")
+            self.state["parent_sweep_upper"][ch] = upper
+            cursor = None
+            acc = set()
+            fc = {}
+            save_state(self.state)
+
+        pages = 0
+        reached_wm = False
+        reached_end = False
+        page_before = cursor  # 이 페이지를 GET 할 때 쓴 before(재시도 시 여기로 되돌림)
         while pages < PARENT_SWEEP_MAX_PAGES:
             q = f"/channels/{ch}/messages?limit={PARENT_SWEEP_PAGE_LIMIT}"
-            if before:
-                q += f"&before={before}"
+            if page_before:
+                q += f"&before={page_before}"
             tc, msgs = api("GET", q)
             if tc != 200 or not isinstance(msgs, list):
-                break  # HTTP 오류 → 갭 남음, complete=False
+                # 일시 오류: 커서 보존, 다음 폴에서 이어서(리뷰 Major 1 — 재개).
+                print(f"sweep channel {ch}: page GET failed {tc} — resume next poll", flush=True)
+                break
             if not msgs:
-                complete = True
+                reached_end = True
                 break
             pages += 1
-            for m in msgs:
+            halted = False
+            for m in msgs:  # newest-first
                 mid = m.get("id")
+                if not mid:
+                    continue
                 if wm and _id_le(mid, wm):
-                    reached = True
+                    reached_wm = True  # 하한에 닿음 — 이전 갭 다 덮음
                     break
-                collected.append(m)
-            if reached:
-                complete = True  # 이전 워터마크에 닿음 → 이전 갭 다 덮음
+                if _id_le(upper, mid) and mid != upper:
+                    continue  # 상한보다 새 메시지 → 다음 스캔에서
+                a = m.get("author") or {}
+                if a.get("bot") or str(a.get("id")) != str(USER_ID):
+                    continue  # 봇 메시지(결과 등)는 요청이 아니다
+                text = (m.get("content") or "").strip()
+                if not text:
+                    continue
+                if mid in acc:
+                    continue  # 이번 스캔에서 이미 발행
+                try:
+                    ok = self._ingest(ch, mid, text)
+                except Exception:
+                    traceback.print_exc()
+                    ok = False
+                if ok or mid in (self.state.get("seen_messages") or []):
+                    acc.add(mid)
+                else:
+                    # 발행 실패: 이 페이지를 벗어나지 않게 커서를 되돌려 재시도(리뷰 Minor 3).
+                    fc[mid] = int(fc.get(mid, 0)) + 1
+                    if fc[mid] >= PARENT_SWEEP_MAX_RETRY:
+                        # 영구 실패로 보고 넘긴다(스캔이 영영 막히지 않게).
+                        print(f"sweep channel {ch}: message {mid} publish failed {fc[mid]}x — give up (skip)", flush=True)
+                        acc.add(mid)
+                    else:
+                        halted = True
+                        break
+            if reached_wm:
                 break
+            if halted:
+                # 같은 페이지를 다음 폴에서 다시 읽어 실패 건만 재시도(수락 건은 acc 로 스킵).
+                self.state["parent_sweep_cursor"][ch] = page_before
+                self.state["parent_sweep_accepted"][ch] = list(acc)
+                self.state["parent_sweep_failcount"][ch] = fc
+                save_state(self.state)
+                print(f"sweep channel {ch}: publish failed, halted — resume same page next poll", flush=True)
+                return
             if len(msgs) < PARENT_SWEEP_PAGE_LIMIT:
-                complete = True  # 더 오래된 메시지 없음 → 끝까지 덮음
+                reached_end = True
                 break
-            before = msgs[-1].get("id")  # 이 페이지에서 가장 오래된 것의 before 로 계속
-        collected.reverse()  # 오래된 것부터 처리하도록(여기서 딱 한 번)
-        return collected, complete
+            page_before = msgs[-1].get("id")  # 이 페이지 가장 오래된 것의 before 로 계속
+            self.state["parent_sweep_cursor"][ch] = page_before
+            self.state["parent_sweep_accepted"][ch] = list(acc)
+            self.state["parent_sweep_failcount"][ch] = fc
+            save_state(self.state)
+
+        if reached_wm or reached_end:
+            # 상한부터 하한(또는 채널 끝)까지 끝까지 읽고 발행도 모두 성공 → 상한으로 커밋.
+            self.state["parent_sweep_watermark"][ch] = upper
+            self.state["parent_sweep_upper"].pop(ch, None)
+            self.state["parent_sweep_cursor"].pop(ch, None)
+            self.state["parent_sweep_accepted"].pop(ch, None)
+            self.state["parent_sweep_failcount"].pop(ch, None)
+            save_state(self.state)
+            print(f"sweep channel {ch}: scan complete, watermark -> {upper}", flush=True)
+        else:
+            # 페이지 상한 도달(아직 하한 못 봄): 커서·accepted 보존, 다음 폴 이어서(리뷰 Major 1).
+            self.state["parent_sweep_cursor"][ch] = page_before
+            self.state["parent_sweep_accepted"][ch] = list(acc)
+            self.state["parent_sweep_failcount"][ch] = fc
+            save_state(self.state)
+            print(f"sweep channel {ch}: page cap reached, cursor={page_before} — resume next poll", flush=True)
 
     def sweep_channel(self) -> None:
         """게이트웨이가 놓친 메시지를 REST 로 주워온다(백업 입구)."""
         ch = self.state.get("channel_id")
         if not ch:
             return
-        # 1) 부모 채널: 사용자 글 → 새 요청
-        #    최신 20개만 보면, 일반 요청 결과가 부모 채널로 직접 올라오면서 짧은 결과가
-        #    여럿 쌓였을 때 게이트웨이가 놓친 사용자 요청이 창 밖으로 밀려 가려진다(PR #28
-        #    리뷰 Major). 그래서 이전 복구 지점(watermark)까지 `before` 로 거꾸로 페이징해
-        #    회수하고, **수집이 끝까지 성공(complete)하고 그 안의 글이 모두 정상 ingest 된
-        #    뒤에만** 워터마크를 전진시킨다. 한 폴당 페이지 수에 상한을 둬 레이트리밋을 막고,
-        #    상한/오류로 못 덮었으면 워터마크를 보존해 다음 폴에서 이어 덮는다.
-        ch_msgs, ch_complete = self._recent_channel_messages(ch)
-        if ch_msgs and len(ch_msgs) == 1 and ch_msgs[0].get("_baseline"):
-            # 첫 스캔: 히스토리는 ingest 하지 않고 최신 id 로 기준선만 세운다.
-            if ch_complete and ch_msgs[0].get("id"):
-                self.state.setdefault("parent_sweep_watermark", {})[ch] = ch_msgs[0]["id"]
-                save_state(self.state)
-                print(f"sweep channel {ch}: baseline watermark set to {ch_msgs[0]['id']} (no history ingest)", flush=True)
-        else:
-            all_ok = True
-            for m in ch_msgs:  # 오래된 → 최신
-                a = m.get("author") or {}
-                if a.get("bot") or str(a.get("id")) != str(USER_ID):
-                    continue
-                mid = m.get("id")
-                if not mid:
-                    continue
-                text = (m.get("content") or "").strip()
-                if not text:
-                    continue
-                # _ingest 는 이미 본 메시지/발행 실패 시 False. 발행 실패면 워터마크를
-                # 전진시키지 않아 다음 폴에서 재시도되게 한다(#10).
-                try:
-                    if not self._ingest(ch, mid, text):
-                        # seen_messages 에 이미 있는 메시지(정상 스킵)는 실패가 아니다.
-                        if mid not in (self.state.get("seen_messages") or []):
-                            all_ok = False
-                except Exception:
-                    traceback.print_exc()
-                    all_ok = False
-            if ch_complete and all_ok and ch_msgs:
-                self.state.setdefault("parent_sweep_watermark", {})[ch] = ch_msgs[-1]["id"]
-                save_state(self.state)
-            elif ch_msgs:
-                print(f"sweep channel {ch}: incomplete scan (complete={ch_complete}, ok={all_ok}) — watermark preserved", flush=True)
+        # 1) 부모 채널: 사용자 글 → 새 요청 (중단·재개·중복 없는 durable 복구 스캔)
+        self._sweep_parent_channel(ch)
         # 2) 우리가 만든 결정 스레드: 미답 스레드의 사용자 자유 문장 답 회수(백업)
         code, data = api("GET", f"/channels/{ch}/threads/active")
         if code == 200 and isinstance(data, dict):
