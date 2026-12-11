@@ -24,9 +24,15 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
+
+# 연결이 여러 스레드에서 공유되므로(check_same_thread=False) 쓰기 트랜잭션을 프로세스
+# 전역 락으로 직렬화한다. BEGIN IMMEDIATE 경합으로 인한 "cannot start a transaction
+# within a transaction" / "database is locked" 를 막는다. 읽기는 WAL 스냅샷이라 락 불필요.
+_WRITE_LOCK = threading.RLock()
 
 
 def _bus_root() -> str:
@@ -51,7 +57,12 @@ def connect(path: str | None = None) -> sqlite3.Connection:
     """WAL·busy_timeout·foreign_keys 를 건 연결을 연다(행은 dict 로)."""
     p = path or db_path()
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    conn = sqlite3.connect(p, timeout=5.0, isolation_level=None)  # autocommit; 트랜잭션은 직접
+    # check_same_thread=False: 브리지는 디스코드 게이트웨이·워커 등 여러 스레드에서 같은
+    # 연결을 쓴다. sqlite3 기본값(True)은 생성 스레드 밖에서 쓰면 ProgrammingError 를 던진다.
+    # 동시 쓰기는 write_tx(BEGIN IMMEDIATE)가 직렬화하고, 읽기는 WAL 로 스냅샷 일관성을
+    # 가지므로 스레드 간 공유가 안전하다.
+    conn = sqlite3.connect(p, timeout=5.0, isolation_level=None,
+                           check_same_thread=False)  # autocommit; 트랜잭션은 직접
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=5000")
@@ -195,14 +206,19 @@ def _migrate(conn: sqlite3.Connection, from_version: int) -> None:
 
 @contextmanager
 def write_tx(conn: sqlite3.Connection):
-    """쓰기 트랜잭션(BEGIN IMMEDIATE). 단일 쓰기 직렬화 + 예외 시 롤백."""
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        yield conn
-        conn.execute("COMMIT")
-    except Exception:
-        conn.execute("ROLLBACK")
-        raise
+    """쓰기 트랜잭션(BEGIN IMMEDIATE). 단일 쓰기 직렬화 + 예외 시 롤백.
+
+    연결이 여러 스레드에서 공유되므로 프로세스 전역 _WRITE_LOCK 으로 한 번에 한
+    스레드만 트랜잭션에 들어가게 한다(중첩 BEGIN / database is locked 방지).
+    """
+    with _WRITE_LOCK:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
 
 
 # ---------------------------------------------------------------- locks
