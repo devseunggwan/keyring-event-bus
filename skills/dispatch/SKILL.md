@@ -133,9 +133,11 @@ the bridge posts each element as its own Discord thread. Element schema:
  "recommended":"<label>","recommended_reason":"<why>","if_no_decision":"<default if undecided>"}
 ```
 
-Every decision question **must** carry `options`. Without options the answer arrives as
-free text in `decision` and cannot be consumed as a decision (confirmed 2026-12-11).
-Even when free-form wording is wanted, provide options and allow free input as the last
+Every decision question **must** carry `options`. An options-less question still gets
+an answer — the bridge publishes the user's free text in `decision` — but that answer
+is raw text, not one of the option labels, so nothing downstream can match it to a
+choice (confirmed 2026-12-11). Give options so the reply normalizes to a label; when
+free-form wording is wanted, still provide options and allow free input as the last
 resort.
 
 The persona is a **closed vocabulary**: only ids in `conf/personas.json` are
