@@ -112,8 +112,16 @@ def check_orphans() -> None:
                 ts = float(rec.get("ts") or 0)
             except Exception:
                 continue
-            if ts >= cutoff:
-                today_n += 1
+            if ts < cutoff:
+                continue
+            # 테스트·e2e·프로브 결과는 정상 폐기 대상이다(레포 규칙). 하네스 경보에서 뺀다.
+            tid = str(rec.get("task_id") or "")
+            if tid.startswith(("test-", "e2e-", "probe-", "smoke-", "audit-", "verify-")):
+                continue
+            # task_id 도 결과 본문도 없는 빈 레코드는 라우팅 실패가 아니라 잡음이다.
+            if not tid and not (rec.get("result") or {}):
+                continue
+            today_n += 1
     except Exception:
         pass
     if today_n > 0:
