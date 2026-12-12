@@ -3,21 +3,22 @@
 # the gate: run it (through tests/run.sh) before opening a PR and paste the
 # output into the PR's verification comment.
 #
-# Blocking: ruff, shellcheck, gitleaks.
-# Advisory (print, never fail): markdownlint on changed files, mypy.
-# A missing tool is reported as SKIP with its install hint, not as a pass.
+# Blocking: ruff, shellcheck, gitleaks. A missing blocking tool fails the run.
+# Advisory (print, never fail): markdownlint on changed files, mypy. A missing
+# advisory tool prints SKIP with its install hint.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 fail=0
 skip() { echo "SKIP $1 (not installed; $2)"; }
+missing() { echo "MISSING $1 (blocking; install with: $2)"; fail=1; }
 
 echo "== ruff"
 if command -v ruff >/dev/null 2>&1; then
   ruff check . || fail=1
 else
-  skip ruff "pip install ruff"
+  missing ruff "pip install ruff"
 fi
 
 echo "== shellcheck"
@@ -37,14 +38,14 @@ if command -v shellcheck >/dev/null 2>&1; then
     shellcheck --severity=warning --exclude=SC2154,SC2034 "${tests[@]}" || fail=1
   fi
 else
-  skip shellcheck "brew install shellcheck"
+  missing shellcheck "brew install shellcheck"
 fi
 
 echo "== gitleaks"
 if command -v gitleaks >/dev/null 2>&1; then
   gitleaks git --no-banner --redact . || fail=1
 else
-  skip gitleaks "brew install gitleaks"
+  missing gitleaks "brew install gitleaks"
 fi
 
 echo "== markdownlint (advisory, files changed against origin/main)"
