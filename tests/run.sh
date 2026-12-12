@@ -48,6 +48,9 @@ python3 tests/button_and_consume_test.py || fail=1
 echo "== record_dispatch status-on-dispatch + detection alive (no broker)"
 bash tests/record_dispatch_status_test.sh || fail=1
 
+echo "== approval gate (미승인 차단·디스코드 답 승인, no broker)"
+python3 tests/approval_gate_test.py || fail=1
+
 echo "== state_db (WAL·DB lock·멱등·마이그레이션, no broker)"
 python3 tests/state_db_test.py || fail=1
 

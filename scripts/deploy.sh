@@ -16,6 +16,28 @@
 #   scripts/deploy.sh --repo <dir> --target <dir>
 set -euo pipefail
 
+# ── 승인 게이트(2026-12-12 승관님 "무조건 디스코드 스레드로") ─────────────────
+# 배포는 되돌리기 어려운 행동이라 디스코드 스레드 승인 없이는 실행하지 않는다.
+# --check(프리플라이트)·--rollback(장애 복구)은 승인 대상이 아니다.
+# praxis 원칙: 게이트에는 에이전트가 붙일 수 있는 우회 스위치를 두지 않는다.
+# 범위 밖으로 두는 것(--check 프리플라이트, --rollback 장애 복구)만 예외다.
+# 소스(source)해서 함수만 쓰는 경우(테스트)는 실행이 아니다 — 게이트 대상 아님.
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+case " $* " in
+  *" --check "*|*" --rollback "*) ;;
+  *)
+    TARGET_KEY="${KEYRING_DEPLOY_TARGET:-$HOME/workspace/orchestrator}"
+    if ! python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/approval_gate.py" \
+          check deploy "$TARGET_KEY" >/tmp/keyring_approval_deploy.json 2>&1; then
+      echo "배포 차단: 디스코드 스레드 승인이 없습니다." >&2
+      cat /tmp/keyring_approval_deploy.json >&2 || true
+      echo "승인 질문은 q-keyring 스레드에 올렸습니다. 답이 오면 다시 실행하세요." >&2
+      exit 2
+    fi
+    ;;
+esac
+fi
+
 REPO="${KEYRING_DEPLOY_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 TARGET="${KEYRING_DEPLOY_TARGET:-$HOME/workspace/orchestrator}"
 REF="origin/main"
