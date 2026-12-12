@@ -162,8 +162,8 @@ target2 = posts2[0]["path"].split("/channels/")[1].split("/messages")[0] if post
 # 질문 스레드(t2)가 있으면 그 스레드로 간다.
 check("C2 posts to question thread t2", "t2", target2)
 
-# ---- C3. 질문 스레드가 정리(cleaned)됐으면 답장할 곳이 없다 → 스킵(오프셋 전진) ----
-# 새 방향에서는 결과가 스레드로 가고 지우지 않으므로, 스레드가 cleaned 면 대상이 없다.
+# ---- C3. 질문 스레드가 정리(cleaned)됐어도 다시 열어 답장한다 ----
+# 5분 뒤 정리해도 늦게 온 결과가 사라지지 않게 아카이브를 풀고 답장한다(승관님 2026-12-12 지시).
 stateC3 = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
            "channel_id": "PARENT-3",
            "questions": {"req-q3": {
@@ -171,7 +171,8 @@ stateC3 = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_
                "message_id": "q3", "num": 9, "title": "질문3", "answered": True, "cleaned": True,
                "result_pending": True, "hold_until": NOW + 1800}}}
 postsC3, stateC3 = stub_reply(stateC3, [{"task_id": "req-q3", "status": "done", "summary": "완료3"}], NOW)
-check("C3 skip when question thread cleaned", 0, len(postsC3))
+check("C3 reopens archived question thread and replies", 1, len(postsC3))
+check("C3 reply goes to the archived thread", "/channels/t3/messages", (postsC3[0].get("path") if postsC3 else None))
 check("C3 offset advanced anyway", "0:1", f"0:{stateC3['result_offsets'].get('0')}")
 
 # ---- D. 비-JSON 레코드 뒤 정상 결과가 답장된다 ----

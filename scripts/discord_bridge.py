@@ -65,7 +65,8 @@ KST = timezone(timedelta(hours=9))
 DELETE_AFTER_SECS = 90
 THREAD_CLEANUP_SECS = 300   # 답 반영(또는 결과 답장) 후 스레드 정리까지 유예 (5분)
 THREAD_ARCHIVE_DURATION = 10080  # 스레드 아카이브 유지(7일) — 삭제 대신 접기만
-THREAD_RESULT_HOLD_MAX_SECS = 1800   # 답한 뒤 결과 답장을 기다리는 최대 보관(30분). 넘으면 그냥 정리.
+THREAD_RESULT_HOLD_MAX_SECS = 300    # 답한 뒤 5분 안에 정리한다(승관님 2026-12-12 지시).
+                                     # 결과가 늦게 와도 스레드는 삭제가 아니라 아카이브라 다시 열어 답장한다.
 CHANNEL_SWEEP_INTERVAL = 1800   # q-keyring 채널 주기 청소 간격 (30분)
 CHANNEL_KEEP_SECS = 86400       # 봇 메시지 보존 기간 (24시간)
 SWEEP_MAX_DELETE = 50           # 한 번 청소에서 지울 최대 개수 (레이트리밋 방지)
@@ -1726,9 +1727,25 @@ def _reply_result_sync(state: dict) -> None:
                 thread_q_meta = q_meta
                 parent_ch = state.get("channel_id") or q_meta.get("parent_id")
                 _ensure_thread_open(target_ch)
+            elif from_questions and q_meta and q_meta.get("thread_id"):
+                # 질문 스레드가 이미 정리(아카이브)됐다. 삭제가 아니라 접기만 했으므로 다시 열어
+                # 결과를 답장한다 — 5분 뒤 정리해도 늦게 온 결과가 사라지지 않게(승관님 지시).
+                target_ch = q_meta["thread_id"]
+                thread_q_meta = q_meta
+                parent_ch = state.get("channel_id") or q_meta.get("parent_id")
+                code, _ = api("PATCH", f"/channels/{target_ch}", {"archived": False})
+                if code not in (200, 204):
+                    print(f"skip result reply {tid}: cannot reopen archived thread {target_ch} ({code})",
+                          flush=True)
+                    replied.append(key)
+                    state["replied_results"] = replied[-500:]
+                    offs[part] = nxt
+                    save_state(state)
+                    continue
+                print(f"reopened archived question thread {target_ch} for late result {tid}", flush=True)
             elif from_questions:
-                # 결정 질문인데 스레드가 없다(정리됨/옛 기록) → 답장할 곳이 없다. 로그만.
-                print(f"skip result reply {tid}: question {matched_key} has no live thread "
+                # 결정 질문인데 스레드 자체가 없다(옛 기록) → 답장할 곳이 없다. 로그만.
+                print(f"skip result reply {tid}: question {matched_key} has no thread "
                       f"(cleaned={bool(q_meta and q_meta.get('cleaned'))})", flush=True)
                 replied.append(key)
                 state["replied_results"] = replied[-500:]
