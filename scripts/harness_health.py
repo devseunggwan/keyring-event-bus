@@ -210,9 +210,41 @@ def check_bridge_errors() -> None:
             "state/bridge.log 확인")
 
 
+# 8) 크론 명부 — 주기 대비 조용한 크론(이벤트 발행 주체)
+def check_cron_roster() -> None:
+    try:
+        sys.path.insert(0, HERE)
+        import cron_roster
+        rows = cron_roster.roster()
+    except Exception as e:
+        add("warn", "cron", f"크론 명부 읽기 실패: {e}", "")
+        return
+    stale = [r for r in rows if r.get("stale") and r.get("enabled") and not r.get("internal")]
+    if stale:
+        names = ", ".join((r["title"] or r["id"]) for r in stale[:5])
+        add("warn", "cron", f"주기 대비 조용한 크론 {len(stale)}개: {names}",
+            "그 크론이 결과를 cron_digest_add.sh 로 남기는지, 실제로 도는지 확인")
+
+
+# 9) 크론 명부 요약(문제 없어도 항상 한 줄)
+def roster_summary() -> str:
+    try:
+        sys.path.insert(0, HERE)
+        import cron_roster
+        rows = cron_roster.roster()
+    except Exception:
+        return ""
+    live = [r for r in rows if r.get("enabled") and r.get("recurring")]
+    if not live:
+        return ""
+    parts = [f"{r['title'] or r['id']}" for r in live]
+    return f"가동 중인 반복 크론 {len(live)}개: " + ", ".join(parts)
+
+
 def main() -> int:
     for fn in (check_procs, check_missing_results, check_orphans,
-               check_dispatch_failures, check_db, check_lag, check_bridge_errors):
+               check_dispatch_failures, check_db, check_lag, check_bridge_errors,
+               check_cron_roster):
         try:
             fn()
         except Exception as e:
@@ -229,6 +261,9 @@ def main() -> int:
     date = time.strftime("%Y-%m-%d")
     if not findings:
         print(f"# 🩺 하네스 점검 {date}\n\n이상 없음. 프로세스·결과·DB·적체 모두 정상.")
+        sm = roster_summary()
+        if sm:
+            print(f"\n{sm}")
         return 0
     print(f"# 🩺 하네스 점검 {date}\n")
     print(f"문제 {len(bad)}건(심각) · {len(warn)}건(주의)\n")
