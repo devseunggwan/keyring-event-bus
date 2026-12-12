@@ -105,7 +105,41 @@ json.dump({"questions": {"OLD": {"answered": True, "decision": "승인"}}},
 rc, out, _ = run(root3, "approval_gate.py", "check", "merge", "PR-OLD")
 check("오래된 질문의 늦은 답도 승인", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
 
-for r in (root, root2, root3):
+
+# 6) 브리지 답의 정본은 DB bridge_state — 낡은 JSON 파일만 있으면 못 본다(PR-37 회귀)
+root4 = make_tree()
+c = sqlite3.connect(os.path.join(root4, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS bridge_state(
+    name TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at INTEGER)""")
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER)""")
+c.execute("insert or replace into approvals(request_id,kind,target,title,state,created_at) "
+          "values('DBQ','merge','PR-DB','t','open',0)")
+c.execute("insert or replace into bridge_state(name,json,updated_at) values('bridge',?,0)",
+          (json.dumps({"questions": {"DBQ": {"answered": True, "decision": "승인"}}}),))
+c.commit(); c.close()
+# 낡은 파일 사본에는 이 질문이 없다
+json.dump({"questions": {}}, open(os.path.join(root4, "state", "discord_bridge.json"), "w"))
+rc, out, _ = run(root4, "approval_gate.py", "check", "merge", "PR-DB")
+check("DB bridge_state 의 답을 읽는다(낡은 JSON 무시)", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
+
+# 7) 표에 기록된 승인은 브리지 상태가 비어도 인정한다
+root5 = make_tree()
+c = sqlite3.connect(os.path.join(root5, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER)""")
+c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at) "
+          "values('DONE','deploy','/tmp/t','t','answered','승인',0)")
+c.commit(); c.close()
+json.dump({"questions": {}}, open(os.path.join(root5, "state", "discord_bridge.json"), "w"))
+rc, out, _ = run(root5, "approval_gate.py", "check", "deploy", "/tmp/t")
+check("기록된 승인은 유지된다", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
+
+for r in (root, root2, root3, root4, root5):
     shutil.rmtree(r, ignore_errors=True)
 
 print()
