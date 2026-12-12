@@ -109,7 +109,8 @@ take_snapshot() {
 }
 
 restore_snapshot() {
-  local snap="${1:-$(cat "$CUR_SNAP_FILE" 2>/dev/null || true)}"
+  local snap
+  snap="$(cat "$CUR_SNAP_FILE" 2>/dev/null || true)"
   [[ -n "$snap" && -d "$snap" ]] || die "복원할 스냅샷이 없음"
   log "스냅샷 복원: $snap"
   # 현재 코드 디렉터리를 지우고 스냅샷으로 되돌린다.
