@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import tempfile
 import os
 import subprocess
 import sys
@@ -81,49 +82,111 @@ def load_state() -> dict:
 
 
 def save_state(d: dict) -> None:
+    """고유 임시 파일 + os.replace. 두 프로세스가 동시에 저장해도 서로의 경로를 지우지 않는다."""
     os.makedirs(os.path.dirname(STATE), exist_ok=True)
-    tmp = STATE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(d, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, STATE)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(STATE), prefix=".daily_threads_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(d, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, STATE)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+        raise
 
 
 def thread_name(date: str) -> str:
     return f"📅 {date}"
 
 
+def _cache_key(ch: str, date: str) -> str:
+    """캐시 키는 채널+날짜. 날짜만으로 키를 잡으면 다른 채널의 스레드를 재사용해 엉뚱한 곳에 보낸다."""
+    return f"{ch}:{date}"
+
+
+def _thread_ok(tid: str, ch: str) -> dict | None:
+    """스레드가 살아 있고 이 채널 소속인지 확인한다. 아니면 None."""
+    code, d = api("GET", f"/channels/{tid}")
+    if code != 200 or not isinstance(d, dict):
+        return None
+    if str(d.get("parent_id") or "") != str(ch):
+        return None
+    return d
+
+
+def _guild_id() -> str:
+    return os.environ.get("DISCORD_GUILD_ID") or os.environ.get("KEYRING_GUILD_ID") or "1524275350581018694"
+
+
+def _find_in_channel(ch: str, name: str) -> str | None:
+    """이름으로 스레드를 찾는다. 길드 활성 스레드 → 채널 아카이브 공개 스레드 순.
+
+    Discord 에는 채널 단위 활성 스레드 목록 라우트가 없다(`/channels/{id}/threads/active` 는 404).
+    활성은 길드 단위(`/guilds/{gid}/threads/active`)로 받아 parent_id 로 거른다.
+    """
+    code, d = api("GET", f"/guilds/{_guild_id()}/threads/active")
+    if code == 200 and isinstance(d, dict):
+        for t in d.get("threads", []) or []:
+            if t.get("name") == name and str(t.get("parent_id") or "") == str(ch):
+                return t["id"]
+    # 아카이브된 공개 스레드도 본다(오래된 날짜를 다시 보낼 때 중복 생성을 막는다).
+    before = None
+    for _ in range(10):
+        q = "?limit=100&before=" + before if before else "?limit=100"
+        code, d = api("GET", f"/channels/{ch}/threads/archived/public{q}")
+        if code != 200 or not isinstance(d, dict):
+            break
+        for t in d.get("threads", []) or []:
+            if t.get("name") == name:
+                return t["id"]
+        if not d.get("has_more"):
+            break
+        threads = d.get("threads") or []
+        if not threads:
+            break
+        before = threads[-1].get("thread_metadata", {}).get("archive_timestamp")
+        if not before:
+            break
+    return None
+
+
 def find_or_create_thread(ch: str, date: str, dry: bool) -> tuple[str, str]:
     """(thread_id, how) — how 는 'cached'|'found'|'created'|'dry'."""
     st = load_state()
     by_date = st.setdefault("by_date", {})
+    key = _cache_key(ch, date)
     name = thread_name(date)
 
-    cached = by_date.get(date)
+    cached = by_date.get(key)
     if cached:
-        # 살아 있는지 확인(아카이브면 재개)
-        code, d = api("GET", f"/channels/{cached}")
-        if code == 200 and isinstance(d, dict):
-            if d.get("thread_metadata", {}).get("archived"):
+        d = _thread_ok(cached, ch)
+        if d is not None:
+            if d.get("thread_metadata", {}).get("archived") and not dry:
                 api("PATCH", f"/channels/{cached}", {"archived": False})
             return cached, "cached"
+        by_date.pop(key, None)
 
-    # 활성 스레드 목록에서 이름으로 찾기
-    code, d = api("GET", f"/channels/{ch}/threads/active")
-    if code == 200 and isinstance(d, dict):
-        for t in d.get("threads", []) or []:
-            if t.get("name") == name:
-                by_date[date] = t["id"]
-                save_state(st)
-                return t["id"], "found"
+    found = _find_in_channel(ch, name)
+    if found:
+        by_date[key] = found
+        save_state(st)
+        if not dry:
+            d = _thread_ok(found, ch)
+            if d and d.get("thread_metadata", {}).get("archived"):
+                api("PATCH", f"/channels/{found}", {"archived": False})
+        return found, "found"
 
     if dry:
         return f"(dry:{name})", "dry"
 
-    # 없으면 새 공개 스레드 생성
     code, d = api("POST", f"/channels/{ch}/threads",
                   {"name": name, "type": 11, "auto_archive_duration": 10080})
     if code in (200, 201) and isinstance(d, dict) and d.get("id"):
-        by_date[date] = d["id"]
+        by_date[key] = d["id"]
         save_state(st)
         return d["id"], "created"
     raise RuntimeError(f"thread create failed: {code} {str(d)[:200]}")

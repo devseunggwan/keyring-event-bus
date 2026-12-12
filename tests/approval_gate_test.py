@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""approval_gate · approval_watch 회귀 — 승인 없이는 실행되지 않는다."""
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.join(os.path.dirname(HERE), "scripts")
+fails = []
+
+
+def check(name, cond, detail=""):
+    print(("PASS " if cond else "FAIL ") + name + (f"  {detail}" if not cond else ""))
+    if not cond:
+        fails.append(name)
+
+
+def make_tree():
+    root = tempfile.mkdtemp(prefix="apv-")
+    os.makedirs(os.path.join(root, "state"))
+    shutil.copy(os.path.join(os.path.dirname(HERE), "state", "keyring.db"),
+                os.path.join(root, "state", "keyring.db"))
+    for f in ("approval_gate.py", "approval_watch.py"):
+        src = open(os.path.join(SCRIPTS, f)).read()
+        src = src.replace('ROOT = os.path.dirname(HERE)', f'ROOT = "{root}"')
+        open(os.path.join(root, f), "w").write(src)
+    return root
+
+
+def run(root, script, *args):
+    p = subprocess.run([sys.executable, os.path.join(root, script), *args],
+                       capture_output=True, text=True, timeout=60)
+    return p.returncode, p.stdout.strip(), p.stderr.strip()
+
+
+# 1) 승인 이력이 없으면 check 는 2 로 막는다
+root = make_tree()
+c = sqlite3.connect(os.path.join(root, "state", "keyring.db"))
+c.execute("delete from approvals")
+c.commit(); c.close()
+rc, out, err = run(root, "approval_gate.py", "check", "merge", "PR-999")
+check("미승인은 exit 2 로 차단", rc == 2, f"rc={rc} out={out[:200]}")
+check("차단 시 approved=false", '"approved": false' in out.replace("'", '"'), out[:200])
+
+# 2) 승인 전에는 질문을 한 번만 올린다(중복 게시 방지)
+n_before = None
+c = sqlite3.connect(os.path.join(root, "state", "keyring.db"))
+n_before = c.execute("select count(*) from approvals where kind='merge' and target='PR-999'").fetchone()[0]
+c.close()
+check("질문 1건만 등록", n_before == 1, f"n={n_before}")
+
+# 3) 디스코드 답이 착지하면 승인으로 넘어간다
+rid = None
+c = sqlite3.connect(os.path.join(root, "state", "keyring.db"))
+rid = c.execute("select request_id from approvals where target='PR-999'").fetchone()[0]
+c.close()
+json.dump({"questions": {rid: {"answered": True, "decision": "승인"}}},
+          open(os.path.join(root, "state", "discord_bridge.json"), "w"))
+rc, out, err = run(root, "approval_gate.py", "check", "merge", "PR-999")
+check("디스코드 답이 오면 승인", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
+
+# 4) watch 는 답이 없으면 silent, 있으면 wake
+root2 = make_tree()
+c = sqlite3.connect(os.path.join(root2, "state", "keyring.db"))
+c.execute("delete from approvals")
+c.execute("insert into approvals(request_id,kind,target,title,state,created_at) "
+          "values('R1','deploy','/tmp/t','t','open',0)")
+c.commit(); c.close()
+json.dump({"questions": {}}, open(os.path.join(root2, "state", "discord_bridge.json"), "w"))
+rc, out, _ = run(root2, "approval_watch.py")
+check("답 없으면 silent", '"decision": "silent"' in out, out[:200])
+json.dump({"questions": {"R1": {"answered": True, "decision": "승인"}}},
+          open(os.path.join(root2, "state", "discord_bridge.json"), "w"))
+rc, out, _ = run(root2, "approval_watch.py")
+check("답 오면 wake", '"decision": "wake"' in out, out[:200])
+check("wake payload 에 승인 항목", '"approvals"' in out and "R1" in out, out[:300])
+rc, out, _ = run(root2, "approval_watch.py")
+check("한 번 처리한 승인은 다시 깨우지 않는다", '"decision": "silent"' in out, out[:200])
+
+# 5) 오래된 질문에 뒤늦게 온 답도 승인이다
+root3 = make_tree()
+c = sqlite3.connect(os.path.join(root3, "state", "keyring.db"))
+c.execute("delete from approvals")
+c.execute("insert into approvals(request_id,kind,target,title,state,created_at) "
+          "values('OLD','merge','PR-OLD','t','open',1)")
+c.commit(); c.close()
+json.dump({"questions": {"OLD": {"answered": True, "decision": "승인"}}},
+          open(os.path.join(root3, "state", "discord_bridge.json"), "w"))
+rc, out, _ = run(root3, "approval_gate.py", "check", "merge", "PR-OLD")
+check("오래된 질문의 늦은 답도 승인", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
+
+for r in (root, root2, root3):
+    shutil.rmtree(r, ignore_errors=True)
+
+print()
+print(f"{'ALL OK' if not fails else 'FAILURES: ' + ', '.join(fails)}")
+sys.exit(0 if not fails else 1)

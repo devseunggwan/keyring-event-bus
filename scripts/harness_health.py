@@ -3,7 +3,9 @@
 
 승관님 요청(2026-12-12 00:46): "추가로 일자마다 하네스 문제점 파악해서 개선했으면 좋겠습니다"
 
-읽기 전용. 아무것도 고치지 않는다 — 찾아서 보고하고, 고칠 것은 따로 승인받는다.
+고치지 않는다 — 찾아서 보고하고, 고칠 것은 따로 승인받는다.
+단, 부르는 도구 가운데 일부는 자기 상태를 남긴다(결과 누락 스캐너의 스냅샷·스로틀 기록,
+크론 명부의 첫 관측 시각). 그것은 점검의 부산물이고 하네스 동작을 바꾸지 않는다.
 
 점검 항목:
   1) 브리지/레드판다 프로세스 살아있나 (cgroup 이 system.slice 인지 = 도구 호출에 안 갇혔는지)
@@ -15,7 +17,7 @@
   7) 브리지 최근 오류 로그 개수
 
 사용: python3 scripts/harness_health.py [--json]
-종료코드: 0 항상(점검 자체 실패만 1).
+종료코드: 0 정상(문제를 찾아도 0 — 보고가 목적), 1 점검 자체가 실패했을 때.
 """
 from __future__ import annotations
 
@@ -30,8 +32,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 DB = os.path.join(ROOT, "state", "keyring.db")
 BACKUP_DIR = os.path.join(ROOT, "state", "backup")
-HOOK_STATE = os.path.expanduser("~/.config/keyring/hook-state")
-LOG = os.path.join(ROOT, "state", "bridge.log")
+HOOK_STATE = (os.environ.get("KEYRING_HOOK_STATE") or os.environ.get("HATCH_HOOK_STATE_DIR")
+              or os.path.expanduser("~/.config/keyring/hook-state"))
+LOG = os.path.join(ROOT, "logs", "discord_bridge.log")
 
 findings: list[dict] = []
 
@@ -73,11 +76,16 @@ def check_procs() -> None:
 # 2) 결과 누락
 def check_missing_results() -> None:
     rc, out = sh([sys.executable, os.path.join(HERE, "missing_result_scan.py")], timeout=60)
+    # 스크립트는 사람이 읽는 텍스트를 찍는다. 기계 판독은 그것이 쓰는 스냅샷 JSON 을 읽는다.
+    snap = os.path.join(os.environ.get("MISSING_RESULT_STATE_DIR") or
+                        os.path.join(ROOT, "state"), "missing_results.json")
     try:
-        d = json.loads(out)
-    except Exception:
+        d = json.load(open(snap))
+    except Exception as e:
+        if rc != 0:
+            add("warn", "results", f"결과 누락 점검 실행 실패 rc={rc}", "missing_result_scan.py 직접 실행")
         return
-    cands = d.get("candidates") or d.get("missing") or []
+    cands = d.get("missing") or d.get("candidates") or []
     if cands:
         add("warn", "results", f"결과 누락 의심 {len(cands)}건: " +
             ", ".join((c.get("task_id") or "?")[:24] for c in cands[:5]),
@@ -90,30 +98,26 @@ def check_orphans() -> None:
     if not os.path.exists(p):
         return
     cutoff = time.time() - 86400
-    n = 0
-    try:
-        for line in open(p):
-            try:
-                d = json.loads(line)
-            except Exception:
-                continue
-            ts = d.get("ts") or ""
-            # ts 문자열 비교가 어려우면 전체 최근 줄 수로 본다
-            n += 1
-    except Exception:
-        return
-    # 파일이 오늘 얼마나 늘었는지 대신 최근 200줄 중 오늘 날짜
-    today = time.strftime("%Y-%m-%d")
+    # 레코드의 ts(epoch 초)로 오늘 것을 센다. 본문 문자열에 날짜가 있는지로 보면
+    # 오늘 쓴 레코드를 놓치고, 오래된 레코드가 오늘 날짜를 언급하면 잘못 센다.
     today_n = 0
     try:
-        lines = open(p).read().splitlines()[-500:]
+        lines = open(p, errors="replace").read().splitlines()[-500:]
         for line in lines:
-            if today in line:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                ts = float(rec.get("ts") or 0)
+            except Exception:
+                continue
+            if ts >= cutoff:
                 today_n += 1
     except Exception:
         pass
     if today_n > 0:
-        add("warn", "routing", f"오늘 폴백 스레드로 간 결과 {today_n}건 (요청-결과 연결 확인 필요)",
+        add("warn", "routing", f"오늘 요청 매칭에 실패해 버려진 결과 {today_n}건 (요청-결과 연결 확인 필요)",
             "task_id 재사용 여부·_resolve_request 매칭 확인")
 
 
@@ -146,7 +150,9 @@ def check_db() -> None:
     except Exception as e:
         add("bad", "db", f"DB 열기 실패: {e}", "")
     # 백업 최신성
-    if os.path.isdir(BACKUP_DIR):
+    if not os.path.isdir(BACKUP_DIR):
+        add("warn", "db", "백업 디렉터리가 없다", "bin/backup_db.sh 실행")
+    else:
         files = sorted(f for f in os.listdir(BACKUP_DIR) if f.endswith(".db"))
         if not files:
             add("warn", "db", "백업 파일 없음", "bin/backup_db.sh 실행")
@@ -160,8 +166,9 @@ def check_db() -> None:
 
 # 6) 토픽 적체
 def check_lag() -> None:
-    rc, out = sh(["rpk", "topic", "list", "-b", "127.0.0.1:9092"], timeout=15)
+    rc, out = sh(["rpk", "topic", "list"], timeout=15)
     if rc != 0 or "orchestration" not in out:
+        add("warn", "lag", "토픽 목록을 읽지 못해 적체를 확인하지 못했다", "rpk 연결 확인")
         return
     # consumer_offsets 와 high_watermark 비교
     try:
@@ -171,7 +178,7 @@ def check_lag() -> None:
     except Exception:
         return
     for topic in ("orchestration.dispatch", "orchestration.results"):
-        rc, out = sh(["rpk", "topic", "describe", topic, "-b", "127.0.0.1:9092"], timeout=15)
+        rc, out = sh(["rpk", "topic", "describe", topic, "-a"], timeout=15)
         if rc != 0:
             continue
         # 간단 파싱: HIGH WATERMARK 숫자들
@@ -180,11 +187,11 @@ def check_lag() -> None:
             parts = line.split()
             if len(parts) >= 4 and parts[0].isdigit() and parts[1].isdigit():
                 try:
-                    hw[int(parts[0])] = int(parts[3])
+                    hw[str(parts[0])] = int(parts[3])
                 except Exception:
                     pass
         for p, high in hw.items():
-            off = next((o for t, pp, o in rows if t == topic and pp == p), None)
+            off = next((o for t, pp, o in rows if t == topic and str(pp) == str(p)), None)
             if off is None:
                 continue
             lag = high - off
@@ -207,7 +214,7 @@ def check_bridge_errors() -> None:
         return
     if n > 5:
         add("warn", "bridge", f"최근 로그에 오류 흔적 {n}줄",
-            "state/bridge.log 확인")
+            "logs/discord_bridge.log 확인")
 
 
 # 8) 크론 명부 — 주기 대비 조용한 크론(이벤트 발행 주체)
@@ -242,21 +249,23 @@ def roster_summary() -> str:
 
 
 def main() -> int:
+    checker_failed = False
     for fn in (check_procs, check_missing_results, check_orphans,
                check_dispatch_failures, check_db, check_lag, check_bridge_errors,
                check_cron_roster):
         try:
             fn()
         except Exception as e:
+            checker_failed = True
             add("warn", "checker", f"{fn.__name__} 실패: {e}", "")
 
     bad = [f for f in findings if f["level"] == "bad"]
     warn = [f for f in findings if f["level"] == "warn"]
 
     if "--json" in sys.argv:
-        print(json.dumps({"findings": findings, "bad": len(bad), "warn": len(warn)},
-                         ensure_ascii=False))
-        return 0
+        print(json.dumps({"findings": findings, "bad": len(bad), "warn": len(warn),
+                          "checker_failed": checker_failed}, ensure_ascii=False))
+        return 1 if checker_failed else 0
 
     date = time.strftime("%Y-%m-%d")
     if not findings:

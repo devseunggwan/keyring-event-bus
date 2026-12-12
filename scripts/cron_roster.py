@@ -20,6 +20,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -71,21 +72,29 @@ def parse_front(path: str) -> dict:
 def stale_after_hours(schedule_key: str) -> float | None:
     """이 주기면 최소 이 시간 안에 한 번은 기록이 있어야 한다."""
     sk = (schedule_key or "").strip()
+    # 프론트매터가 `schedule.kind: daily` 처럼 접미 없이 올 수 있다. 같은 뜻으로 맞춘다.
+    if sk in ("daily", "weekly", "monthly", "hourly", "runonce"):
+        sk = {"hourly": "interval@1h"}.get(sk, sk)
     m = re.match(r"interval@(\d+)([smh])", sk)
     if m:
         n, unit = int(m.group(1)), m.group(2)
         secs = n * {"s": 1, "m": 60, "h": 3600}[unit]
         return max(secs * 3 / 3600, 1.0)
-    if sk.startswith("daily@"):
+    if sk == "daily" or sk.startswith("daily@"):
         return 50.0          # 하루 + 여유
-    if sk.startswith("weekly@"):
+    if sk == "weekly" or sk.startswith("weekly@"):
         return 8 * 24.0
-    if sk.startswith("monthly@"):
+    if sk == "monthly" or sk.startswith("monthly@"):
         return 35 * 24.0
     return None
 
 
 def digest_records() -> list[dict]:
+    """다이제스트 한 줄 = 크론 한 번의 완료. 시각은 줄의 `ts`(KST ISO)를 쓴다.
+
+    파일 이름의 날짜만 쓰면 자정 기준으로 나이가 부풀어, 방금 끝난 크론이 조용한 것으로
+    잘못 잡힌다.
+    """
     recs = []
     for p in sorted(glob.glob(os.path.join(DIGEST_DIR, "*.jsonl"))):
         date = os.path.basename(p)[:-6]
@@ -105,6 +114,23 @@ def digest_records() -> list[dict]:
     return recs
 
 
+def _rec_time(r: dict) -> dt.datetime | None:
+    ts = (r.get("ts") or "").strip()
+    if ts:
+        try:
+            t = dt.datetime.fromisoformat(ts)
+            return t if t.tzinfo else t.replace(tzinfo=KST)
+        except Exception:
+            pass
+    d = r.get("_date") or ""
+    if d:
+        try:
+            return dt.datetime.strptime(d, "%Y-%m-%d").replace(tzinfo=KST)
+        except Exception:
+            pass
+    return None
+
+
 def _first_seen() -> dict:
     try:
         d = json.load(open(FIRST_SEEN))
@@ -114,12 +140,22 @@ def _first_seen() -> dict:
 
 
 def _save_first_seen(d: dict) -> None:
+    """고유 임시 파일 + os.replace 로 원자 교체. 두 프로세스가 동시에 저장해도 서로를 깨지 않는다."""
     try:
         os.makedirs(os.path.dirname(FIRST_SEEN), exist_ok=True)
-        tmp = FIRST_SEEN + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(d, f, ensure_ascii=False, indent=1)
-        os.replace(tmp, FIRST_SEEN)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(FIRST_SEEN), prefix=".cron_roster_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(d, f, ensure_ascii=False, indent=1)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, FIRST_SEEN)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except Exception:
+                pass
+            raise
     except Exception:
         pass
 
@@ -128,16 +164,18 @@ def roster() -> list[dict]:
     recs = digest_records()
     first_seen = _first_seen()
     fs_changed = False
-    by_job: dict[str, str] = {}
-    by_title: dict[str, str] = {}
+    by_job: dict[str, dt.datetime] = {}
+    by_title: dict[str, dt.datetime] = {}
     for r in recs:
-        date = r.get("_date") or ""
+        t = _rec_time(r)
+        if t is None:
+            continue
         job = (r.get("job") or "").strip()
         title = (r.get("title") or "").strip()
-        if job and date > by_job.get(job, ""):
-            by_job[job] = date
-        if title and date > by_title.get(title, ""):
-            by_title[title] = date
+        if job and (job not in by_job or t > by_job[job]):
+            by_job[job] = t
+        if title and (title not in by_title or t > by_title[title]):
+            by_title[title] = t
 
     now = dt.datetime.now(KST)
     rows = []
@@ -149,12 +187,13 @@ def roster() -> list[dict]:
             if not jid or jid in seen:
                 continue
             seen.add(jid)
-            last = by_job.get(jid) or by_title.get(fm.get("title", "")) or ""
-            if last:
-                last_dt = dt.datetime.strptime(last, "%Y-%m-%d").replace(tzinfo=KST)
+            last_dt = by_job.get(jid) or by_title.get(fm.get("title", ""))
+            if last_dt:
                 age_h = (now - last_dt).total_seconds() / 3600
+                last = last_dt.strftime("%Y-%m-%d %H:%M")
             else:
                 age_h = None
+                last = ""
             sk = fm.get("schedule_key", "")
             limit = stale_after_hours(sk)
             # runonce 는 한 번 돌고 끝나므로 침묵이 정상이다. 판정에서 뺀다.

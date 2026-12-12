@@ -8,8 +8,8 @@
 #   3) post_daily.py 로 그 날짜 스레드에 게시한다.
 #
 # 이 스크립트는 런타임의 cron 기록을 직접 읽을 수 없으므로, 각 크론이 남기는
-# 결과 요약 파일(~/workspace/cron-digest/YYYY-MM-DD.jsonl)을 소스로 쓴다.
-# 크론 본문에서 마지막에 `bash bin/cron_digest_add.sh "<제목>" "<요약>"` 을 부르면
+# 결과 요약 파일($ROOT/state/cron_digest/YYYY-MM-DD.jsonl)을 소스로 쓴다.
+# 크론 본문에서 마지막에 `bash scripts/cron_digest_add.sh "<제목>" "<요약>"` 을 부르면
 # 그 줄이 오늘 파일에 쌓이고, daily_digest.sh 가 하루 한 번 스레드로 올린다.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,7 +21,9 @@ if [[ ! -s "$F" ]]; then
   echo "daily_digest: 오늘($DATE) 쌓인 크론 요약 없음"
   exit 0
 fi
-python3 - "$F" "$DATE" <<'PY' > /tmp/daily_digest_body.md
+BODY="$(mktemp "${TMPDIR:-/tmp}/daily_digest_body.XXXXXX.md")"
+trap 'rm -f "$BODY"' EXIT
+python3 - "$F" "$DATE" <<'PY' > "$BODY"
 import json, sys, collections
 path, date = sys.argv[1], sys.argv[2]
 by = collections.OrderedDict()
@@ -44,4 +46,4 @@ for title, items in by.items():
         print(f"- {('`'+t+'` ') if t else ''}{first}")
     print()
 PY
-python3 "$ROOT/scripts/post_daily.py" --file /tmp/daily_digest_body.md --title "오늘의 크론 결과 ($DATE)"
+python3 "$ROOT/scripts/post_daily.py" --file "$BODY" --title "오늘의 크론 결과 ($DATE)"

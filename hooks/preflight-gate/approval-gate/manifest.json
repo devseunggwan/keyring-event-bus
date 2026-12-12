@@ -1,0 +1,16 @@
+{
+  "name": "approval-gate",
+  "role": "preflight-gate",
+  "events": ["PreToolUse"],
+  "matcher": ["Bash"],
+  "timeout": 15,
+  "review_by": "2027-03-12",
+  "spec": "SESSION_START.md · state/console_handoff.md 최상단 규칙 — 승인·결정은 채팅으로 묻지 않고 q-keyring 스레드로만",
+  "enforcement": {
+    "scripts/merge_pr.sh": "approval_gate.py check merge PR-<n> 실패 시 exit 2",
+    "scripts/deploy.sh": "approval_gate.py check deploy <target> 실패 시 exit 2"
+  },
+  "bypass": null,
+  "fail_open": "인프라 오류(파이썬 없음·DB 잠김·브리지 상태 없음)면 게이트가 판단하지 않고 통과시킨다. 판단 불가는 차단 사유가 아니다.",
+  "notes": "praxis merge-gate 패턴 이식: 스펙은 문서, 강제는 스크립트 진입점, 에이전트가 붙일 수 있는 우회 스위치는 두지 않는다. --check/--rollback 은 게이트 범위 밖."
+}
