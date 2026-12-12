@@ -78,6 +78,18 @@ def main() -> int:
     still = [i["request_id"] for i in ag.pending_executions(older_than_secs=0)]
     check("3b delete 는 사람 몫으로 남는다", "r3" in still, str(still))
 
+    # 5) 재시도 한도: attempts 가 MAX_ATTEMPTS 에 닿으면 run 이 실행하지 않고 exhausted 로 돌려준다.
+    add("r4", "merge", "PR-999", "answered", "승인", int(time.time()) - 60)
+    c = ag.conn()
+    c.execute("update approvals set attempts=? where request_id='r4'", (ag.MAX_ATTEMPTS,))
+    c.commit(); c.close()
+    rc = ag.do_run("r4")
+    check("5a 한도에 닿은 승인은 자동 재시도를 멈춘다", rc == 0, f"rc={rc}")
+    c = ag.conn()
+    row = c.execute("select executed_at from approvals where request_id='r4'").fetchone()
+    c.close()
+    check("5b 중단된 승인은 미실행으로 남는다(사람이 처리)", row[0] is None, str(row))
+
     print()
     if FAILS:
         print(f"FAILED: {len(FAILS)} check(s): {FAILS}")
