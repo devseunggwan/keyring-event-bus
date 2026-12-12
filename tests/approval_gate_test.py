@@ -139,7 +139,24 @@ json.dump({"questions": {}}, open(os.path.join(root5, "state", "discord_bridge.j
 rc, out, _ = run(root5, "approval_gate.py", "check", "deploy", "/tmp/t")
 check("기록된 승인은 유지된다", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
 
-for r in (root, root2, root3, root4, root5):
+
+# 8) 같은 대상이 `~/x` 와 절대경로로 와도 같은 요청으로 본다(배포 스레드 3개 사고 회귀)
+root6 = make_tree()
+tgt = os.path.join(root6, "orch")
+os.makedirs(tgt, exist_ok=True)
+c = sqlite3.connect(os.path.join(root6, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER)""")
+c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at) "
+          "values('SAME','deploy',?,'t','answered','승인',0)", (os.path.realpath(tgt),))
+c.commit(); c.close()
+json.dump({"questions": {}}, open(os.path.join(root6, "state", "discord_bridge.json"), "w"))
+rc, out, _ = run(root6, "approval_gate.py", "check", "deploy", tgt + "/")
+check("경로 표기가 달라도 같은 승인을 본다", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
+
+for r in (root, root2, root3, root4, root5, root6):
     shutil.rmtree(r, ignore_errors=True)
 
 print()
