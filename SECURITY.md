@@ -29,9 +29,14 @@ Only the latest version on the `main` branch receives security patches.
 
 ## Secret Handling
 
-- The Discord bot token is read from a file outside the checkout into the
-  environment only. It never appears in the repo, logs, or process arguments.
-  `.env.example` shows the expected shape with placeholder values.
+- The Discord bot token is read from a file outside the checkout
+  (`.env.example` shows the expected shape with placeholder values) and never
+  appears in the repo or the logs.
+- It does appear in process arguments while some commands run:
+  `scripts/start-bridge.sh` passes it to `systemd-run --setenv`, and the
+  bridge and `scripts/post_daily.py` pass it to `curl` as an
+  `Authorization` header argument. Other local users can read it from the
+  process list during those calls, so run the bus on a single-user host.
 - `state/`, `logs/`, `redpanda-data/`, `redpanda-coredump/`, `lib/` and `*.env`
   are runtime artifacts and secrets, excluded by `.gitignore`.
 - `scripts/lint.sh` runs `gitleaks git` over the full history, and GitHub

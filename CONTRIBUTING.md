@@ -7,11 +7,14 @@ The checkout runs where it sits: every path resolves from the checkout root
 `.gitignore` excludes. See [`README.md`](README.md) for Redpanda and Discord
 bot setup.
 
-Tools the checks use (a missing one prints `SKIP`, never a pass):
+Tools and packages the checks need. A missing blocking linter fails
+`scripts/lint.sh`; a missing advisory one prints `SKIP`.
 
 | Tool | Used for | Install |
 | ---- | -------- | ------- |
 | `python3` (3.10+) | runtime, tests | system |
+| `websockets` (Python package) | `scripts/discord_bridge.py`, imported by `tests/test_thread_ingest.py` | `pip install websockets` |
+| `jq` | runtime scripts, hooks and the shell tests | `brew install jq` / `apt-get install jq` |
 | `ruff` | Python lint (blocking) | `pip install ruff` |
 | `shellcheck` | shell lint (blocking) | `brew install shellcheck` |
 | `gitleaks` | secret scan over history (blocking) | `brew install gitleaks` |

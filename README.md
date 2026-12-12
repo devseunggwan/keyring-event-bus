@@ -75,8 +75,9 @@ See `docs/OPERATIONS.md` (cron → bus glue) and `docs/cron-task-example.md`.
 
 ## Security
 
-- The bot token is read from a file into the environment only. It never appears
-  in the repo, logs, or process arguments.
+- The bot token is read from a file outside the checkout and never appears in
+  the repo or the logs. It is visible in process arguments while some commands
+  run; see `SECURITY.md`.
 - `state/`, `logs/`, `redpanda-data/`, `redpanda-coredump/`, `lib/` and `*.env`
   are runtime artifacts and secrets, excluded by `.gitignore`.
 
