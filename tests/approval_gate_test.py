@@ -45,7 +45,8 @@ c.execute("""CREATE TABLE IF NOT EXISTS approvals(
     title TEXT, state TEXT NOT NULL, decision TEXT,
     created_at INTEGER, answered_at INTEGER)""")
 c.execute("delete from approvals")
-c.commit(); c.close()
+c.commit()
+c.close()
 rc, out, err = run(root, "approval_gate.py", "check", "merge", "PR-999")
 check("미승인은 exit 2 로 차단", rc == 2, f"rc={rc} out={out[:200]}")
 check("차단 시 approved=false", '"approved": false' in out.replace("'", '"'), out[:200])
@@ -77,7 +78,8 @@ c.execute("""CREATE TABLE IF NOT EXISTS approvals(
 c.execute("delete from approvals")
 c.execute("insert into approvals(request_id,kind,target,title,state,created_at) "
           "values('R1','deploy','/tmp/t','t','open',0)")
-c.commit(); c.close()
+c.commit()
+c.close()
 json.dump({"questions": {}}, open(os.path.join(root2, "state", "discord_bridge.json"), "w"))
 rc, out, _ = run(root2, "approval_watch.py")
 check("답 없으면 silent", '"decision": "silent"' in out, out[:200])
@@ -99,7 +101,8 @@ c.execute("""CREATE TABLE IF NOT EXISTS approvals(
 c.execute("delete from approvals")
 c.execute("insert into approvals(request_id,kind,target,title,state,created_at) "
           "values('OLD','merge','PR-OLD','t','open',1)")
-c.commit(); c.close()
+c.commit()
+c.close()
 json.dump({"questions": {"OLD": {"answered": True, "decision": "승인"}}},
           open(os.path.join(root3, "state", "discord_bridge.json"), "w"))
 rc, out, _ = run(root3, "approval_gate.py", "check", "merge", "PR-OLD")
@@ -119,7 +122,8 @@ c.execute("insert or replace into approvals(request_id,kind,target,title,state,c
           "values('DBQ','merge','PR-DB','t','open',0)")
 c.execute("insert or replace into bridge_state(name,json,updated_at) values('bridge',?,0)",
           (json.dumps({"questions": {"DBQ": {"answered": True, "decision": "승인"}}}),))
-c.commit(); c.close()
+c.commit()
+c.close()
 # 낡은 파일 사본에는 이 질문이 없다
 json.dump({"questions": {}}, open(os.path.join(root4, "state", "discord_bridge.json"), "w"))
 rc, out, _ = run(root4, "approval_gate.py", "check", "merge", "PR-DB")
@@ -134,7 +138,8 @@ c.execute("""CREATE TABLE IF NOT EXISTS approvals(
     created_at INTEGER, answered_at INTEGER)""")
 c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at) "
           "values('DONE','deploy','/tmp/t','t','answered','승인',0)")
-c.commit(); c.close()
+c.commit()
+c.close()
 json.dump({"questions": {}}, open(os.path.join(root5, "state", "discord_bridge.json"), "w"))
 rc, out, _ = run(root5, "approval_gate.py", "check", "deploy", "/tmp/t")
 check("기록된 승인은 유지된다", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")

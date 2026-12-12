@@ -24,7 +24,6 @@ import threading
 from datetime import datetime, timezone, timedelta
 from urllib.parse import quote
 
-import websockets
 from websockets.asyncio.client import connect
 
 # 순수 판정 로직은 같은 폴더의 decision_lifecycle.py 에 있다(브로커·디스코드 없이 테스트 가능).
@@ -611,7 +610,6 @@ def parse_context(text: str) -> tuple[str, dict]:
         ctx["options"] = [{"label": o.split(":", 1)[0].strip(),
                            "impact": o.split(":", 1)[1].strip()} if ":" in o else {"label": o}
                           for o in opts]
-    goal = "\n".join(goal_prefix + goal_lines).strip() or title
     # [2026-12-05 22:20 「지금 수정」 확정] 원하는 것(goal_prefix) 값이 버려지지 않게 ctx 로 노출.
     # 원하는 것이 있으면 그것을, 없으면 나머지 goal 텍스트를 ctx["goal"] 로 남긴다.
     if goal_prefix:
@@ -1619,7 +1617,6 @@ def _reply_result_sync(state: dict) -> None:
             continue
         now = int(time.time())
         matched_key, is_suffix, from_questions = _resolve_request(state, tid, now)
-        is_request_like = tid.startswith("req-") or tid.startswith("test-") or tid.startswith("e2e-")
         # 질문(questions) 매칭은 접두사와 무관하게 살린다. publish-request 는 접두사 없는
         # request_id/task_id 도 받으므로, 접두사 검사로만 거르면 그런 결정 질문의 결과가
         # 조용히 유실된다(오프셋만 전진). 일반 요청은 기존대로 접두사를 요구한다.
@@ -1779,7 +1776,6 @@ def _reply_result_sync(state: dict) -> None:
         partial = None     # #7: 일부 조각만 전달됨 → 미전송 조각을 다음 폴로 미룸(답장 완료 처리 금지)
         if messages:
             failed_post = False
-            failed_mi = -1
             for mi, embeds in enumerate(messages):
                 # 확인 버튼은 조각을 다 올린 뒤 첫 메시지에 PATCH 로 붙인다(#2):
                 # 게시 도중 클릭이 와도 result_msgs 가 이미 완전한 묶음을 갖고 있다.
@@ -1796,7 +1792,6 @@ def _reply_result_sync(state: dict) -> None:
                 print(f"replied result {tid} -> {mcode} (thread {target_ch}, embed msg {mi})", flush=True)
                 if mcode not in (200, 201) or not isinstance(mmsg, dict) or not mmsg.get("id"):
                     failed_post = True
-                    failed_mi = mi
                     retryable = rl or mcode == 429 or (isinstance(mcode, int) and mcode >= 500)
                     break
                 sent_ids.append(str(mmsg["id"]))

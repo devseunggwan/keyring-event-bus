@@ -4,13 +4,12 @@
 2026-12-07 실사례: 리포트의 데이터 라벨 "※ 확인 필요:" 를 사용자 질문으로 오탐해
 엉뚱한 결정 질문을 자동 발행했다. 판정 규칙을 좁힌 뒤 아래 케이스가 유지되는지 본다.
 """
+import importlib.util
 import os
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
-
-import importlib.util
 
 spec = importlib.util.spec_from_file_location(
     "audit_missing_questions", os.path.join(ROOT, "scripts", "audit_missing_questions.py"))

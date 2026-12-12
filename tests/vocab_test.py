@@ -72,7 +72,6 @@ check("A 사용자 제목 보존(한글)", "레포 PR 정리" in q.get("title", 
 check("A 시스템 값 전부 ASCII", all(is_ascii(v) for v in system_values_ascii(q)), True)
 
 # ---------------------------------------------------------------- B. audit 자동 질문
-import subprocess as _sp  # noqa: E402
 _orig_run = audit.subprocess.run
 captured = {}
 
