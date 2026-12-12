@@ -161,13 +161,14 @@ posts, stateD = stub_run(stateD, [{"task_id": "req-x", "status": "done", "summar
 check("D reply still delivered to thread (archive, not delete)", 1, len(posts))
 check("D offset advanced", 1, stateD["result_offsets"].get("0"))
 
-# ---- E. 정리(cleaned)된 질문 → 스킵 ----
+# ---- E. 정리(cleaned)된 질문 → 다시 열어 답장(늦게 온 결과 유실 방지) ----
 stateE = {"requests": {}, "result_offsets": {}, "replied_results": [], "result_msgs": {},
           "questions": {"req-y": {
               "task_id": "req-y", "thread_id": "t-cleaned", "channel_id": "t-cleaned",
               "message_id": "q", "num": 2, "answered": True, "cleaned": True}}}
 posts, stateE = stub_run(stateE, [{"task_id": "req-y", "status": "done", "summary": "s"}], NOW)
-check("E no reply when question cleaned", 0, len(posts))
+check("E reopens cleaned question thread and replies", 1, len(posts))
+check("E reply goes to the cleaned thread", "/channels/t-cleaned/messages", (posts[0].get("path") if posts else None))
 
 # ---- G. 일반 요청 결과는 **요청 메시지에 딸린 결과 스레드**로 간다(지우지 않음) ----
 # 승관님 2026-12-11 지시: 결과는 스레드로 확인할 수 있게. 스레드는 삭제 대신 아카이브.
