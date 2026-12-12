@@ -39,7 +39,10 @@ esac
 fi
 
 REPO="${KEYRING_DEPLOY_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+# 게이트(approval_gate.py)는 대상 경로를 realpath 로 정규화해 승인을 찾는다. 배포도
+# 같은 값을 써야 `~/workspace/orchestrator` 승인이 다른 트리에 쓰이지 않는다(리뷰 지적).
 TARGET="${KEYRING_DEPLOY_TARGET:-$HOME/workspace/orchestrator}"
+TARGET="$(python3 -c 'import os,sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$TARGET")"
 REF="origin/main"
 MODE="deploy"           # deploy | check | rollback
 SNAP_ROOT_NAME="state/deploy" # $TARGET/state/deploy (런타임 영역, .gitignore 대상)
@@ -55,7 +58,9 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --ref)       REF="${2:?}"; shift 2 ;;
     --repo)      REPO="${2:?}"; shift 2 ;;
-    --target)    TARGET="${2:?}"; shift 2 ;;
+    --target)    TARGET="${2:?}"
+                 TARGET="$(python3 -c 'import os,sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$TARGET")"
+                 shift 2 ;;
     --check)     MODE="check"; shift ;;
     --rollback)  MODE="rollback"; shift ;;
     -h|--help)   sed -n '2,20p' "${BASH_SOURCE[0]}"; exit 0 ;;
