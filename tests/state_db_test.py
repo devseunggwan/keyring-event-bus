@@ -111,9 +111,9 @@ def test_migration_idempotent():
         json.dump(bridge, f)
     db = os.path.join(d, "keyring.db")
     env = dict(os.environ, KEYRING_DB_PATH=db, KEYRING_BUS_ROOT=d)
-    r1 = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "migrate_state_to_db.py"),
+    r1 = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "migrate_state_to_db.py"),
                          "--state", d, "--db", db], capture_output=True, text=True, env=env)
-    r2 = subprocess.run([sys.executable, os.path.join(ROOT, "bin", "migrate_state_to_db.py"),
+    r2 = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "migrate_state_to_db.py"),
                          "--state", d, "--db", db], capture_output=True, text=True, env=env)
     check("⑤ 마이그레이션 1회 OK", 0, r1.returncode)
     check("⑤ 마이그레이션 2회(멱등) OK", 0, r2.returncode)
