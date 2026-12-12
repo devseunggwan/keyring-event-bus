@@ -254,6 +254,16 @@ def check_pending_approvals() -> None:
         return
     for it in items[:5]:
         mins = int(it.get("age_min") or 0)
+        # 실행기가 이미 손을 뗀 건(재시도 소진·외부 차단)은 "안 돌고 있다"가 아니라
+        # "사람이 풀어 줘야 한다"이다. 문구를 갈라 오해를 막는다.
+        err = (it.get("last_error") or "")
+        attempts = int(it.get("attempts") or 0)
+        if attempts >= 3 or "exhausted" in err or "blocked" in err or "awaiting" in err:
+            reason = err.split("|")[0].strip() or "자동 실행 불가"
+            add("warn", "approval",
+                f"승인났지만 자동 실행이 멈춤: {it['kind']} {it['target']} — {reason}",
+                "사람이 풀어 줘야 한다(리뷰·브랜치 보호 등). 실행기는 재시도하지 않는다")
+            continue
         add("warn", "approval",
             f"승인됐는데 {mins}분째 실행 안 됨: {it['kind']} {it['target']} ({it['decision']})",
             "approval_executor.py 가 자동 실행한다(merge/deploy). delete·external-send 는 사람이 처리")
