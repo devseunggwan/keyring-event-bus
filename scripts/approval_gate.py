@@ -402,11 +402,11 @@ def do_run(request_id: str) -> int:
 # ---------------------------------------------------------------- misc
 def do_list() -> int:
     c = conn()
-    rows = c.execute("select request_id,kind,target,title,state,created_at,decision from approvals "
-                     "order by created_at desc limit 40").fetchall()
+    rows = c.execute("select request_id,kind,target,title,state,created_at,decision,executed_at "
+                     "from approvals order by created_at desc limit 40").fetchall()
     c.close()
     out = []
-    for rid, kind, target, title, state, created, decision in rows:
+    for rid, kind, target, title, state, created, decision, executed in rows:
         if state == "open":
             ok, ans = answer_of(rid)
             if ok and ans:
