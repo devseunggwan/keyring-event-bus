@@ -68,6 +68,16 @@ def target_is_real(kind: str, target: str) -> bool:
     return True
 
 
+def executed_at_of(c: sqlite3.Connection, request_id: str):
+    """승인 실행 원장의 executed_at(없으면 None). 열이 없는 옛 DB 는 None 으로 본다."""
+    try:
+        row = c.execute("select executed_at from approvals where request_id=?",
+                        (request_id,)).fetchone()
+        return row[0] if row else None
+    except sqlite3.OperationalError:
+        return None
+
+
 def conn() -> sqlite3.Connection:
     c = sqlite3.connect(DB, timeout=15)
     c.execute("""CREATE TABLE IF NOT EXISTS approvals(
@@ -230,14 +240,19 @@ def do_check(kind: str, target: str) -> int:
                      (kind, target)).fetchall()
     for rid, state, created, stored in rows:
         # 표에 이미 승인으로 기록된 건은 브리지 상태가 정리돼도 인정한다.
+        # 단, **이미 실행된 승인은 다시 쓰지 않는다.** 대상 문자열만 같으면 승인이 무기한
+        # 유효해져, 어제 승인 하나로 오늘 배포가 새 승인 없이 통과했다(2026-12-13 발견).
         if state == "answered" and (stored or "").strip():
+            if executed_at_of(c, rid) is not None:
+                continue  # 실행 완료된 승인 — 다음 후보를 본다
             c.close()
             print(json.dumps({"approved": True, "request_id": rid, "decision": stored},
                              ensure_ascii=False))
             return 0
         # 답이 왔는지는 나이와 무관하게 먼저 본다. 오래된 질문에 뒤늦게 답이 와도 승인은 승인이다.
+        # 다만 이미 실행된 승인은 재사용하지 않는다(같은 이유).
         ok, ans = answer_of(rid)
-        if ok and ans:
+        if ok and ans and executed_at_of(c, rid) is None:
             c.execute("update approvals set state='answered', decision=?, answered_at=? "
                       "where request_id=?", (ans, int(time.time()), rid))
             c.commit()
