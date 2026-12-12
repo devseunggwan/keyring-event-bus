@@ -22,4 +22,4 @@ else
 fi
 
 # 2) 디스코드 브리지 (토큰은 파일에서 읽어 systemd --setenv 로만 넘긴다)
-"$ROOT/scripts/start-bridge.sh" || { echo "discord bridge failed"; exit $?; }
+"$ROOT/scripts/start-bridge.sh" || { rc=$?; echo "discord bridge failed"; exit "$rc"; }

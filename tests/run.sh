@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run every check that needs no broker: manifest/skill invariants, shell
-# syntax, python compile, and root-path resolution.
+# Run every check that needs no broker: manifest/skill invariants, static
+# lint (scripts/lint.sh), shell syntax, python compile, and root-path resolution.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -9,6 +9,9 @@ fail=0
 
 echo "== manifest"
 python3 scripts/check_manifest.py || fail=1
+
+echo "== lint"
+bash scripts/lint.sh || fail=1
 
 echo "== shell syntax"
 while IFS= read -r f; do

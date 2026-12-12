@@ -127,8 +127,8 @@ def post_question(kind: str, target: str, title: str, detail: str,
         "title": title,
         "why": detail,
         "facts": [f"종류: {kind}", f"대상: {target}"],
-        "options": [{"label": l, "impact": IMPACT.get(l, "이 스레드의 답대로 진행합니다.")}
-                    for l in labels],
+        "options": [{"label": label, "impact": IMPACT.get(label, "이 스레드의 답대로 진행합니다.")}
+                    for label in labels],
         "recommended": labels[0],
         "if_no_decision": "승인 전에는 실행하지 않습니다.",
         "session": "approval-gate",
@@ -153,7 +153,8 @@ def do_request(kind: str, target: str, title: str, detail: str, options: list[st
         if ok:
             c.execute("update approvals set state='answered', decision=?, answered_at=? "
                       "where request_id=?", (ans, int(time.time()), row[0]))
-            c.commit(); c.close()
+            c.commit()
+            c.close()
             print(json.dumps({"request_id": row[0], "state": "answered", "decision": ans},
                              ensure_ascii=False))
             return 0
@@ -173,7 +174,8 @@ def do_request(kind: str, target: str, title: str, detail: str, options: list[st
         return 2
     c.execute("insert or replace into approvals(request_id,kind,target,title,state,created_at) "
               "values(?,?,?,?, 'open', ?)", (rid, kind, target, title, int(time.time())))
-    c.commit(); c.close()
+    c.commit()
+    c.close()
     print(json.dumps({"request_id": rid, "state": "open",
                       "note": "q-keyring 스레드에 결정 질문을 올렸다"}, ensure_ascii=False))
     return 0
@@ -198,7 +200,8 @@ def do_check(kind: str, target: str) -> int:
         if ok and ans:
             c.execute("update approvals set state='answered', decision=?, answered_at=? "
                       "where request_id=?", (ans, int(time.time()), rid))
-            c.commit(); c.close()
+            c.commit()
+            c.close()
             print(json.dumps({"approved": True, "request_id": rid, "decision": ans},
                              ensure_ascii=False))
             return 0
@@ -227,7 +230,8 @@ def do_check(kind: str, target: str) -> int:
     c = conn()
     c.execute("insert or replace into approvals(request_id,kind,target,title,state,created_at) "
               "values(?,?,?,?, ?, ?)", (rid, kind, target, title, state, int(time.time())))
-    c.commit(); c.close()
+    c.commit()
+    c.close()
     print(json.dumps({"approved": False, "request_id": rid, "state": state, "note": note},
                      ensure_ascii=False))
     return 2
@@ -269,9 +273,11 @@ def main() -> int:
         i = 0
         while i < len(args):
             if args[i] == "--detail" and i + 1 < len(args):
-                detail = args[i + 1]; i += 2
+                detail = args[i + 1]
+                i += 2
             elif args[i] == "--option" and i + 1 < len(args):
-                options.append(args[i + 1]); i += 2
+                options.append(args[i + 1])
+                i += 2
             else:
                 i += 1
         return do_request(kind, target, title, detail, options)

@@ -81,7 +81,7 @@ def check_missing_results() -> None:
                         os.path.join(ROOT, "state"), "missing_results.json")
     try:
         d = json.load(open(snap))
-    except Exception as e:
+    except Exception:
         if rc != 0:
             add("warn", "results", f"결과 누락 점검 실행 실패 rc={rc}", "missing_result_scan.py 직접 실행")
         return
