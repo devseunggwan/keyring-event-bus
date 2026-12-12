@@ -323,6 +323,10 @@ case "$MODE" in
     [[ "$PREV_SHA" != "$NEW_SHA" ]] && local_force=1
     if restart_all "$local_force" && health_check; then
       log "배포 성공 — $NEW_SHA 기동·헬스체크 통과 (prev=$PREV_SHA, force=$local_force)"
+      # 실행 원장: 승인된 배포가 실제로 끝났음을 남긴다.
+      python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/approval_gate.py" \
+        done deploy "${TARGET_KEY:-${KEYRING_DEPLOY_TARGET:-$HOME/workspace/orchestrator}}" \
+        --result "deploy ok $NEW_SHA" >/dev/null 2>&1 || true
       exit 0
     else
       warn "배포 후 헬스체크 실패 → 자동 롤백"
