@@ -10,7 +10,7 @@ STATE="${KEYRING_STATE_DIR:-$ROOT/state}"
 DB="${KEYRING_DB_PATH:-$STATE/keyring.db}"
 BACKUP_DIR="$STATE/backup"
 KEEP="${KEYRING_DB_BACKUP_KEEP:-7}"
-STAMP="$(date +%Y%m%d)"
+STAMP="$(TZ=Asia/Seoul date +%Y%m%d)"
 DST="$BACKUP_DIR/keyring-$STAMP.db"
 
 mkdir -p "$BACKUP_DIR"
