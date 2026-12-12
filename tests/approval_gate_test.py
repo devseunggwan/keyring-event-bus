@@ -144,7 +144,40 @@ json.dump({"questions": {}}, open(os.path.join(root5, "state", "discord_bridge.j
 rc, out, _ = run(root5, "approval_gate.py", "check", "deploy", "/tmp/t")
 check("기록된 승인은 유지된다", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
 
-for r in (root, root2, root3, root4, root5):
+
+# 7) 존재하지 않는 대상으로는 승인 질문을 올리지 않는다(/tmp/other 사고 회귀)
+root7 = make_tree()
+c = sqlite3.connect(os.path.join(root7, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER, executed_at INTEGER, exec_result TEXT)""")
+c.execute("delete from approvals")
+c.commit()
+c.close()
+rc, out, _ = run(root7, "approval_gate.py", "check", "deploy", "/tmp/definitely-not-a-real-dir")
+check("없는 배포 대상은 질문을 올리지 않고 막는다", rc == 2 and "unposted" in out, f"rc={rc} {out[:200]}")
+c = sqlite3.connect(os.path.join(root7, "state", "keyring.db"))
+n = c.execute("select count(*) from approvals").fetchone()[0]
+c.close()
+check("없는 대상은 승인 행도 만들지 않는다", n == 0, f"n={n}")
+
+# 8) 이미 실행된 승인은 다시 쓰지 않는다(무기한 재사용 구멍 회귀)
+root8 = make_tree()
+c = sqlite3.connect(os.path.join(root8, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER, executed_at INTEGER, exec_result TEXT)""")
+c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at,answered_at,executed_at) "
+          "values('USED','deploy','/tmp','t','answered','승인',0,0,1)")
+c.commit()
+c.close()
+json.dump({"questions": {}}, open(os.path.join(root8, "state", "discord_bridge.json"), "w"))
+rc, out, _ = run(root8, "approval_gate.py", "check", "deploy", "/tmp")
+check("실행된 승인은 재사용되지 않는다", rc == 2 and '"approved": false' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
+
+for r in (root, root2, root3, root4, root5, root7, root8):
     shutil.rmtree(r, ignore_errors=True)
 
 print()
