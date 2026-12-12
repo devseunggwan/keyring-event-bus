@@ -44,6 +44,21 @@ IMPACT = {
 
 
 # ---------------------------------------------------------------- DB
+def norm_target(target: str) -> str:
+    """같은 대상이 `~/x` 와 `/home/hatch/x` 로 다르게 들어와 별개 요청이 되던 문제를 막는다.
+
+    이 때문에 배포 한 건에 스레드가 3개 생겼다(#100083~#100085).
+    """
+    t = (target or "").strip()
+    # 경로처럼 생긴 대상만 정규화한다. 'PR-37' 같은 식별자는 그대로 둔다.
+    if not (t.startswith(("~", "/")) or os.sep in t):
+        return t
+    try:
+        return os.path.realpath(os.path.expanduser(t))
+    except Exception:
+        return t
+
+
 def conn() -> sqlite3.Connection:
     c = sqlite3.connect(DB, timeout=15)
     c.execute("""CREATE TABLE IF NOT EXISTS approvals(
@@ -145,6 +160,7 @@ def post_question(kind: str, target: str, title: str, detail: str,
 
 
 def do_request(kind: str, target: str, title: str, detail: str, options: list[str]) -> int:
+    target = norm_target(target)
     c = conn()
     row = c.execute("select request_id, state from approvals where kind=? and target=? "
                     "order by created_at desc limit 1", (kind, target)).fetchone()
@@ -181,6 +197,7 @@ def do_request(kind: str, target: str, title: str, detail: str, options: list[st
 
 # --------------------------------------------------------------- check
 def do_check(kind: str, target: str) -> int:
+    target = norm_target(target)
     c = conn()
     rows = c.execute("select request_id, state, created_at, decision from approvals "
                      "where kind=? and target=? order by "
