@@ -437,6 +437,26 @@ def main() -> int:
             i = sys.argv.index("--older-than-secs")
             secs = int(sys.argv[i + 1])
         return do_pending(secs)
+    if cmd == "note":
+        if len(sys.argv) < 3:
+            print("usage: approval_gate.py note <request_id> [--append '<text>']")
+            return 1
+        txt = ""
+        if "--append" in sys.argv:
+            i = sys.argv.index("--append")
+            txt = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
+        c = conn()
+        row = c.execute("select last_error from approvals where request_id=?",
+                        (sys.argv[2],)).fetchone()
+        if not row:
+            c.close()
+            print(json.dumps({"noted": False, "error": "없는 승인"}, ensure_ascii=False)); return 1
+        prev = row[0] or ""
+        new = (prev + (" | " if prev else "") + txt)[:2000]
+        c.execute("update approvals set last_error=? where request_id=?", (new, sys.argv[2]))
+        c.commit(); c.close()
+        print(json.dumps({"noted": True, "last_error": new}, ensure_ascii=False))
+        return 0
     if cmd == "run":
         if len(sys.argv) < 3:
             print("usage: approval_gate.py run <request_id>")

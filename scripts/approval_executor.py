@@ -38,6 +38,37 @@ def gate(*args: str, timeout: int = 1800) -> tuple[int, str]:
     return p.returncode, ((p.stdout or "") + (p.stderr or "")).strip()
 
 
+MARKER = "exhausted-notified"
+
+
+def _first_time_exhausted(items: list[dict], exhausted: list[str]) -> list[str]:
+    """이번에 처음 한도에 닿은 항목만 돌려준다.
+
+    한도에 닿은 항목은 executed_at 이 비어 있으므로 매 회 pending 에 계속 잡힌다. 그대로 두면
+    5분마다 같은 알림이 온다. 그래서 '중단 알림을 이미 했다'를 DB 표시로 남기고, 처음 한 번만
+    보고한다. 사람이 리뷰를 고쳐 다시 실행하면 executed_at 이 채워지며 표시도 의미가 없어진다.
+    """
+    fresh = []
+    for name in exhausted:
+        kind, _, target = name.partition(":")
+        rc, out = gate("pending", "--older-than-secs", "0", timeout=60)
+        hit = None
+        try:
+            for it in json.loads(out or "{}").get("pending", []):
+                if it["kind"] == kind and it["target"] == target:
+                    hit = it
+                    break
+        except Exception:
+            pass
+        if not hit:
+            continue
+        if MARKER in (hit.get("last_error") or ""):
+            continue
+        gate("note", hit["request_id"], "--append", MARKER, timeout=30)
+        fresh.append(name)
+    return fresh
+
+
 def main() -> int:
     try:
         rc, out = gate("pending", "--older-than-secs", str(GRACE), timeout=60)
@@ -71,7 +102,10 @@ def main() -> int:
     if failed:
         print("실행 실패(다음 회 재시도): " + ", ".join(failed), file=sys.stderr)
     if exhausted:
-        print("자동 재시도 중단(사람 처리 필요): " + ", ".join(exhausted))
+        # 같은 '중단'을 5분마다 다시 알리지 않는다 — 처음 멈춘 순간에만 알린다.
+        fresh = _first_time_exhausted(items, exhausted)
+        if fresh:
+            print("자동 재시도 중단(사람 처리 필요): " + ", ".join(fresh))
     if skipped:
         print("사람 처리 필요(자동 실행 제외): " + ", ".join(skipped))
     return 0 if not failed else 0  # 실패해도 크론 자체는 정상 — 재시도는 다음 회
