@@ -34,7 +34,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-DB = os.path.join(ROOT, "state", "keyring.db")
+DB = os.environ.get("APPROVAL_DB") or os.path.join(ROOT, "state", "keyring.db")
 BRIDGE_STATE = os.path.join(ROOT, "state", "discord_bridge.json")
 ROUTER = os.environ.get("APPROVAL_ROUTER") or os.path.join(ROOT, "scripts", "router.sh")
 TTL_SECS = int(os.environ.get("APPROVAL_TTL_SECS", str(24 * 3600)))
