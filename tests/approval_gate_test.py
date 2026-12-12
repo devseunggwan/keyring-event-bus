@@ -22,8 +22,8 @@ def check(name, cond, detail=""):
 def make_tree():
     root = tempfile.mkdtemp(prefix="apv-")
     os.makedirs(os.path.join(root, "state"))
-    shutil.copy(os.path.join(os.path.dirname(HERE), "state", "keyring.db"),
-                os.path.join(root, "state", "keyring.db"))
+    # 라이브 DB 를 복사하지 않는다(운영 상태에 의존하면 테스트가 흔들린다). 빈 DB 로 시작한다.
+    sqlite3.connect(os.path.join(root, "state", "keyring.db")).close()
     for f in ("approval_gate.py", "approval_watch.py"):
         src = open(os.path.join(SCRIPTS, f)).read()
         src = src.replace('ROOT = os.path.dirname(HERE)', f'ROOT = "{root}"')
@@ -40,6 +40,10 @@ def run(root, script, *args):
 # 1) 승인 이력이 없으면 check 는 2 로 막는다
 root = make_tree()
 c = sqlite3.connect(os.path.join(root, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER)""")
 c.execute("delete from approvals")
 c.commit(); c.close()
 rc, out, err = run(root, "approval_gate.py", "check", "merge", "PR-999")
@@ -66,6 +70,10 @@ check("디스코드 답이 오면 승인", rc == 0 and '"approved": true' in out
 # 4) watch 는 답이 없으면 silent, 있으면 wake
 root2 = make_tree()
 c = sqlite3.connect(os.path.join(root2, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER)""")
 c.execute("delete from approvals")
 c.execute("insert into approvals(request_id,kind,target,title,state,created_at) "
           "values('R1','deploy','/tmp/t','t','open',0)")
@@ -84,6 +92,10 @@ check("한 번 처리한 승인은 다시 깨우지 않는다", '"decision": "si
 # 5) 오래된 질문에 뒤늦게 온 답도 승인이다
 root3 = make_tree()
 c = sqlite3.connect(os.path.join(root3, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER)""")
 c.execute("delete from approvals")
 c.execute("insert into approvals(request_id,kind,target,title,state,created_at) "
           "values('OLD','merge','PR-OLD','t','open',1)")
