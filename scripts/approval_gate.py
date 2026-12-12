@@ -67,13 +67,34 @@ def norm(s: str) -> str:
 
 # ------------------------------------------------------- bridge answers
 def bridge_questions() -> dict:
-    """브리지 상태 파일의 questions — 답이 여기 'decision' 으로 착지한다."""
+    """브리지 상태의 questions — 답이 여기 'decision' 으로 착지한다.
+
+    정본은 DB `bridge_state`(name='bridge')의 json 이다. `state/discord_bridge.json`
+    파일은 2026-12-12 DB 전환 뒤 갱신이 멈춘 낡은 사본이라, 그것만 읽으면 새 답을
+    영영 못 본다(실제로 PR-37 승인이 이 때문에 막혔다). DB 를 먼저 보고, DB 에 없을
+    때만 파일로 떨어진다.
+    """
+    q: dict = {}
     try:
-        d = json.load(open(BRIDGE_STATE, errors="replace"))
-        q = d.get("questions")
-        return q if isinstance(q, dict) else {}
+        c = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10)
+        row = c.execute("select json from bridge_state where name='bridge'").fetchone()
+        c.close()
+        if row and row[0]:
+            d = json.loads(row[0])
+            qq = d.get("questions")
+            if isinstance(qq, dict):
+                q = qq
     except Exception:
-        return {}
+        pass
+    if not q:
+        try:
+            d = json.load(open(BRIDGE_STATE, errors="replace"))
+            qq = d.get("questions")
+            if isinstance(qq, dict):
+                q = qq
+        except Exception:
+            pass
+    return q
 
 
 def answer_of(request_id: str) -> tuple[bool, str]:
@@ -161,9 +182,17 @@ def do_request(kind: str, target: str, title: str, detail: str, options: list[st
 # --------------------------------------------------------------- check
 def do_check(kind: str, target: str) -> int:
     c = conn()
-    rows = c.execute("select request_id, state, created_at from approvals where kind=? and target=? "
-                     "order by created_at desc", (kind, target)).fetchall()
-    for rid, state, created in rows:
+    rows = c.execute("select request_id, state, created_at, decision from approvals "
+                     "where kind=? and target=? order by "
+                     "case state when 'answered' then 0 else 1 end, created_at desc",
+                     (kind, target)).fetchall()
+    for rid, state, created, stored in rows:
+        # 표에 이미 승인으로 기록된 건은 브리지 상태가 정리돼도 인정한다.
+        if state == "answered" and (stored or "").strip():
+            c.close()
+            print(json.dumps({"approved": True, "request_id": rid, "decision": stored},
+                             ensure_ascii=False))
+            return 0
         # 답이 왔는지는 나이와 무관하게 먼저 본다. 오래된 질문에 뒤늦게 답이 와도 승인은 승인이다.
         ok, ans = answer_of(rid)
         if ok and ans:
