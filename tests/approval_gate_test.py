@@ -156,7 +156,37 @@ json.dump({"questions": {}}, open(os.path.join(root6, "state", "discord_bridge.j
 rc, out, _ = run(root6, "approval_gate.py", "check", "deploy", tgt + "/")
 check("경로 표기가 달라도 같은 승인을 본다", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
 
-for r in (root, root2, root3, root4, root5, root6):
+# 9) 경로 끝 공백은 디렉터리 정체성이다 — 다른 디렉터리 승인으로 통과하면 안 된다(PR #40 리뷰)
+root7 = make_tree()
+c = sqlite3.connect(os.path.join(root7, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER)""")
+c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at) "
+          "values('SPACE','deploy','/tmp/release','t','answered','승인',0)")
+c.commit(); c.close()
+json.dump({"questions": {}}, open(os.path.join(root7, "state", "discord_bridge.json"), "w"))
+rc, out, _ = run(root7, "approval_gate.py", "check", "deploy", "/tmp/release ")
+check("경로 끝 공백이 다른 대상 승인으로 새지 않는다", rc == 2, f"rc={rc} {out[:200]}")
+
+
+# 10) 정규화 전에 저장된 비정규 표기(`/tmp/deploy/`)도 같은 대상으로 찾는다(PR #40 리뷰)
+root8 = make_tree()
+c = sqlite3.connect(os.path.join(root8, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER)""")
+c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at) "
+          "values('LEGACY','deploy','/tmp/deploy/','t','answered','승인',0)")
+c.commit(); c.close()
+json.dump({"questions": {}}, open(os.path.join(root8, "state", "discord_bridge.json"), "w"))
+rc, out, _ = run(root8, "approval_gate.py", "check", "deploy", "/tmp/deploy")
+check("비정규 표기로 저장된 기존 승인도 찾는다", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
+
+
+for r in (root, root2, root3, root4, root5, root6, root7, root8):
     shutil.rmtree(r, ignore_errors=True)
 
 print()

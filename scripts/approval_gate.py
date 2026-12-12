@@ -44,19 +44,42 @@ IMPACT = {
 
 
 # ---------------------------------------------------------------- DB
+def _is_pathlike(t: str) -> bool:
+    return bool(t) and (t.startswith(("~", "/")) or os.sep in t)
+
+
 def norm_target(target: str) -> str:
     """같은 대상이 `~/x` 와 `/home/hatch/x` 로 다르게 들어와 별개 요청이 되던 문제를 막는다.
 
     이 때문에 배포 한 건에 스레드가 3개 생겼다(#100083~#100085).
+
+    경로 대상은 **공백을 자르지 않는다**: `/tmp/release ` 와 `/tmp/release` 는 다른
+    디렉터리이고, 앞의 승인으로 뒤에 배포가 통과하면 안 된다(리뷰 지적, PR #40).
+    식별자(PR-37 등)만 앞뒤 공백을 정리한다.
     """
-    t = (target or "").strip()
-    # 경로처럼 생긴 대상만 정규화한다. 'PR-37' 같은 식별자는 그대로 둔다.
-    if not (t.startswith(("~", "/")) or os.sep in t):
-        return t
+    raw = target or ""
+    if not _is_pathlike(raw):
+        return raw.strip()
     try:
-        return os.path.realpath(os.path.expanduser(t))
+        return os.path.realpath(os.path.expanduser(raw))
     except Exception:
-        return t
+        return raw
+
+
+def target_candidates(target: str) -> list[str]:
+    """조회 후보 — 새 정규 표기와, 정규화 전에 저장된 기존 표기를 함께 본다.
+
+    정규화를 켜기 전에 저장된 행(`/tmp/deploy/` 처럼 비정규 표기)을 못 찾으면
+    이미 승인된 배포가 차단된다(리뷰 지적, PR #40).
+    """
+    raw = target or ""
+    norm = norm_target(raw)
+    cands = [norm]
+    # 정규화 전 표기(공백은 보존, 끝 슬래시만 다름)도 같은 대상으로 본다.
+    for extra in (raw, norm.rstrip("/"), norm.rstrip("/") + "/" if norm.rstrip("/") else ""):
+        if extra and extra not in cands:
+            cands.append(extra)
+    return cands
 
 
 def conn() -> sqlite3.Connection:
@@ -160,10 +183,13 @@ def post_question(kind: str, target: str, title: str, detail: str,
 
 
 def do_request(kind: str, target: str, title: str, detail: str, options: list[str]) -> int:
+    raw_target = target
     target = norm_target(target)
+    cands = target_candidates(raw_target)
+    marks = ",".join("?" for _ in cands)
     c = conn()
-    row = c.execute("select request_id, state from approvals where kind=? and target=? "
-                    "order by created_at desc limit 1", (kind, target)).fetchone()
+    row = c.execute(f"select request_id, state from approvals where kind=? and target in ({marks}) "
+                    f"order by created_at desc limit 1", (kind, *cands)).fetchone()
     if row and row[1] == "open":
         ok, ans = answer_of(row[0])
         if ok:
@@ -198,11 +224,13 @@ def do_request(kind: str, target: str, title: str, detail: str, options: list[st
 # --------------------------------------------------------------- check
 def do_check(kind: str, target: str) -> int:
     target = norm_target(target)
+    cands = target_candidates(target)
+    marks = ",".join("?" for _ in cands)
     c = conn()
-    rows = c.execute("select request_id, state, created_at, decision from approvals "
-                     "where kind=? and target=? order by "
-                     "case state when 'answered' then 0 else 1 end, created_at desc",
-                     (kind, target)).fetchall()
+    rows = c.execute(f"select request_id, state, created_at, decision from approvals "
+                     f"where kind=? and target in ({marks}) order by "
+                     f"case state when 'answered' then 0 else 1 end, created_at desc",
+                     (kind, *cands)).fetchall()
     for rid, state, created, stored in rows:
         # 표에 이미 승인으로 기록된 건은 브리지 상태가 정리돼도 인정한다.
         if state == "answered" and (stored or "").strip():
