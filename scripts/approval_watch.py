@@ -32,6 +32,23 @@ def emit(decision: str, reason: str, **extra) -> None:
 
 
 def bridge_questions() -> dict:
+    """브리지 질문 상태 — 정본은 DB `bridge_state`(name='bridge').
+
+    `state/discord_bridge.json` 파일은 2026-12-12 DB 전환 뒤 갱신이 멈춘 낡은 사본이다.
+    그것만 읽으면 디스코드 답이 착지해도 영영 silent 로 남는다(실제로 PR #36·#39·#41
+    승인이 2026-12-12 11:5x 에 착지했는데 12시간 동안 실행되지 않았다).
+    """
+    try:
+        c = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=10)
+        row = c.execute("select json from bridge_state where name='bridge'").fetchone()
+        c.close()
+        if row and row[0]:
+            d = json.loads(row[0])
+            q = d.get("questions")
+            if isinstance(q, dict) and q:
+                return q
+    except Exception:
+        pass
     try:
         d = json.load(open(BRIDGE_STATE, errors="replace"))
         q = d.get("questions")
