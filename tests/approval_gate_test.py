@@ -45,7 +45,8 @@ c.execute("""CREATE TABLE IF NOT EXISTS approvals(
     title TEXT, state TEXT NOT NULL, decision TEXT,
     created_at INTEGER, answered_at INTEGER)""")
 c.execute("delete from approvals")
-c.commit(); c.close()
+c.commit()
+c.close()
 rc, out, err = run(root, "approval_gate.py", "check", "merge", "PR-999")
 check("미승인은 exit 2 로 차단", rc == 2, f"rc={rc} out={out[:200]}")
 check("차단 시 approved=false", '"approved": false' in out.replace("'", '"'), out[:200])
@@ -77,7 +78,8 @@ c.execute("""CREATE TABLE IF NOT EXISTS approvals(
 c.execute("delete from approvals")
 c.execute("insert into approvals(request_id,kind,target,title,state,created_at) "
           "values('R1','deploy','/tmp/t','t','open',0)")
-c.commit(); c.close()
+c.commit()
+c.close()
 json.dump({"questions": {}}, open(os.path.join(root2, "state", "discord_bridge.json"), "w"))
 rc, out, _ = run(root2, "approval_watch.py")
 check("답 없으면 silent", '"decision": "silent"' in out, out[:200])
@@ -99,7 +101,8 @@ c.execute("""CREATE TABLE IF NOT EXISTS approvals(
 c.execute("delete from approvals")
 c.execute("insert into approvals(request_id,kind,target,title,state,created_at) "
           "values('OLD','merge','PR-OLD','t','open',1)")
-c.commit(); c.close()
+c.commit()
+c.close()
 json.dump({"questions": {"OLD": {"answered": True, "decision": "승인"}}},
           open(os.path.join(root3, "state", "discord_bridge.json"), "w"))
 rc, out, _ = run(root3, "approval_gate.py", "check", "merge", "PR-OLD")
@@ -119,7 +122,8 @@ c.execute("insert or replace into approvals(request_id,kind,target,title,state,c
           "values('DBQ','merge','PR-DB','t','open',0)")
 c.execute("insert or replace into bridge_state(name,json,updated_at) values('bridge',?,0)",
           (json.dumps({"questions": {"DBQ": {"answered": True, "decision": "승인"}}}),))
-c.commit(); c.close()
+c.commit()
+c.close()
 # 낡은 파일 사본에는 이 질문이 없다
 json.dump({"questions": {}}, open(os.path.join(root4, "state", "discord_bridge.json"), "w"))
 rc, out, _ = run(root4, "approval_gate.py", "check", "merge", "PR-DB")
@@ -134,62 +138,16 @@ c.execute("""CREATE TABLE IF NOT EXISTS approvals(
     created_at INTEGER, answered_at INTEGER)""")
 c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at) "
           "values('DONE','deploy','/tmp/t','t','answered','승인',0)")
-c.commit(); c.close()
+c.commit()
+c.close()
 json.dump({"questions": {}}, open(os.path.join(root5, "state", "discord_bridge.json"), "w"))
 rc, out, _ = run(root5, "approval_gate.py", "check", "deploy", "/tmp/t")
 check("기록된 승인은 유지된다", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
 
 
-# 8) 같은 대상이 `~/x` 와 절대경로로 와도 같은 요청으로 본다(배포 스레드 3개 사고 회귀)
-root6 = make_tree()
-tgt = os.path.join(root6, "orch")
-os.makedirs(tgt, exist_ok=True)
-c = sqlite3.connect(os.path.join(root6, "state", "keyring.db"))
-c.execute("""CREATE TABLE IF NOT EXISTS approvals(
-    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
-    title TEXT, state TEXT NOT NULL, decision TEXT,
-    created_at INTEGER, answered_at INTEGER)""")
-c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at) "
-          "values('SAME','deploy',?,'t','answered','승인',0)", (os.path.realpath(tgt),))
-c.commit(); c.close()
-json.dump({"questions": {}}, open(os.path.join(root6, "state", "discord_bridge.json"), "w"))
-rc, out, _ = run(root6, "approval_gate.py", "check", "deploy", tgt + "/")
-check("경로 표기가 달라도 같은 승인을 본다", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
-
-# 9) 경로 끝 공백은 디렉터리 정체성이다 — 다른 디렉터리 승인으로 통과하면 안 된다(PR #40 리뷰)
+# 7) 존재하지 않는 대상으로는 승인 질문을 올리지 않는다(/tmp/other 사고 회귀)
 root7 = make_tree()
 c = sqlite3.connect(os.path.join(root7, "state", "keyring.db"))
-c.execute("""CREATE TABLE IF NOT EXISTS approvals(
-    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
-    title TEXT, state TEXT NOT NULL, decision TEXT,
-    created_at INTEGER, answered_at INTEGER)""")
-c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at) "
-          "values('SPACE','deploy','/tmp/release','t','answered','승인',0)")
-c.commit(); c.close()
-json.dump({"questions": {}}, open(os.path.join(root7, "state", "discord_bridge.json"), "w"))
-rc, out, _ = run(root7, "approval_gate.py", "check", "deploy", "/tmp/release ")
-check("경로 끝 공백이 다른 대상 승인으로 새지 않는다", rc == 2, f"rc={rc} {out[:200]}")
-
-
-# 10) 정규화 전에 저장된 비정규 표기(`/tmp/deploy/`)도 같은 대상으로 찾는다(PR #40 리뷰)
-root8 = make_tree()
-c = sqlite3.connect(os.path.join(root8, "state", "keyring.db"))
-c.execute("""CREATE TABLE IF NOT EXISTS approvals(
-    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
-    title TEXT, state TEXT NOT NULL, decision TEXT,
-    created_at INTEGER, answered_at INTEGER)""")
-c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at) "
-          "values('LEGACY','deploy','/tmp/deploy/','t','answered','승인',0)")
-c.commit(); c.close()
-json.dump({"questions": {}}, open(os.path.join(root8, "state", "discord_bridge.json"), "w"))
-rc, out, _ = run(root8, "approval_gate.py", "check", "deploy", "/tmp/deploy")
-check("비정규 표기로 저장된 기존 승인도 찾는다", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
-
-
-
-# 9) 존재하지 않는 대상으로는 승인 질문을 올리지 않는다(/tmp/other 사고 회귀)
-root9 = make_tree()
-c = sqlite3.connect(os.path.join(root9, "state", "keyring.db"))
 c.execute("""CREATE TABLE IF NOT EXISTS approvals(
     request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
     title TEXT, state TEXT NOT NULL, decision TEXT,
@@ -197,16 +155,16 @@ c.execute("""CREATE TABLE IF NOT EXISTS approvals(
 c.execute("delete from approvals")
 c.commit()
 c.close()
-rc, out, _ = run(root9, "approval_gate.py", "check", "deploy", "/tmp/definitely-not-a-real-dir")
+rc, out, _ = run(root7, "approval_gate.py", "check", "deploy", "/tmp/definitely-not-a-real-dir")
 check("없는 배포 대상은 질문을 올리지 않고 막는다", rc == 2 and "unposted" in out, f"rc={rc} {out[:200]}")
-c = sqlite3.connect(os.path.join(root9, "state", "keyring.db"))
+c = sqlite3.connect(os.path.join(root7, "state", "keyring.db"))
 n = c.execute("select count(*) from approvals").fetchone()[0]
 c.close()
 check("없는 대상은 승인 행도 만들지 않는다", n == 0, f"n={n}")
 
-# 10) 이미 실행된 승인은 다시 쓰지 않는다(무기한 재사용 구멍 회귀)
-root10 = make_tree()
-c = sqlite3.connect(os.path.join(root10, "state", "keyring.db"))
+# 8) 이미 실행된 승인은 다시 쓰지 않는다(무기한 재사용 구멍 회귀)
+root8 = make_tree()
+c = sqlite3.connect(os.path.join(root8, "state", "keyring.db"))
 c.execute("""CREATE TABLE IF NOT EXISTS approvals(
     request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
     title TEXT, state TEXT NOT NULL, decision TEXT,
@@ -215,14 +173,58 @@ c.execute("insert or replace into approvals(request_id,kind,target,title,state,d
           "values('USED','deploy','/tmp','t','answered','승인',0,0,1)")
 c.commit()
 c.close()
-json.dump({"questions": {}}, open(os.path.join(root10, "state", "discord_bridge.json"), "w"))
-rc, out, _ = run(root10, "approval_gate.py", "check", "deploy", "/tmp")
+json.dump({"questions": {}}, open(os.path.join(root8, "state", "discord_bridge.json"), "w"))
+rc, out, _ = run(root8, "approval_gate.py", "check", "deploy", "/tmp")
 check("실행된 승인은 재사용되지 않는다", rc == 2 and '"approved": false' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
 
 
-# 11) 취소된 승인은 브리지에 옛 답이 남아 있어도 되살아나지 않는다
+# 9) 같은 대상이 `~/x` 와 절대경로로 와도 같은 요청으로 본다(배포 스레드 3개 사고 회귀)
+root9 = make_tree()
+tgt = os.path.join(root9, "orch")
+os.makedirs(tgt, exist_ok=True)
+c = sqlite3.connect(os.path.join(root9, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER, executed_at INTEGER, exec_result TEXT)""")
+c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at) "
+          "values('SAME','deploy',?,'t','answered','승인',0)", (os.path.realpath(tgt),))
+c.commit(); c.close()
+json.dump({"questions": {}}, open(os.path.join(root9, "state", "discord_bridge.json"), "w"))
+rc, out, _ = run(root9, "approval_gate.py", "check", "deploy", tgt + "/")
+check("경로 표기가 달라도 같은 승인을 본다", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
+
+# 10) 경로 끝 공백은 디렉터리 정체성이다 — 다른 디렉터리 승인으로 통과하면 안 된다(PR #40 리뷰)
+root10 = make_tree()
+c = sqlite3.connect(os.path.join(root10, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER, executed_at INTEGER, exec_result TEXT)""")
+c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at) "
+          "values('SPACE','deploy','/tmp/release','t','answered','승인',0)")
+c.commit(); c.close()
+json.dump({"questions": {}}, open(os.path.join(root10, "state", "discord_bridge.json"), "w"))
+rc, out, _ = run(root10, "approval_gate.py", "check", "deploy", "/tmp/release ")
+check("경로 끝 공백이 다른 대상 승인으로 새지 않는다", rc == 2, f"rc={rc} {out[:200]}")
+
+# 11) 정규화 전에 저장된 비정규 표기(`/tmp/deploy/`)도 같은 대상으로 찾는다(PR #40 리뷰)
 root11 = make_tree()
 c = sqlite3.connect(os.path.join(root11, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER, executed_at INTEGER, exec_result TEXT)""")
+c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at) "
+          "values('LEGACY','deploy','/tmp/deploy/','t','answered','승인',0)")
+c.commit(); c.close()
+json.dump({"questions": {}}, open(os.path.join(root11, "state", "discord_bridge.json"), "w"))
+rc, out, _ = run(root11, "approval_gate.py", "check", "deploy", "/tmp/deploy")
+check("비정규 표기로 저장된 기존 승인도 찾는다", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
+
+# 12) 취소된 승인은 브리지에 옛 답이 남아 있어도 되살아나지 않는다
+root12 = make_tree()
+c = sqlite3.connect(os.path.join(root12, "state", "keyring.db"))
 c.execute("""CREATE TABLE IF NOT EXISTS approvals(
     request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
     title TEXT, state TEXT NOT NULL, decision TEXT,
@@ -234,12 +236,12 @@ c.execute("CREATE TABLE IF NOT EXISTS bridge_state(name TEXT PRIMARY KEY, json T
 c.execute("insert or replace into bridge_state(name,json) values('bridge',?)",
           (json.dumps({"questions": {"CANCEL": {"decision": "승인", "title": "t"}}}),))
 c.commit(); c.close()
-rc, out, _ = run(root11, "approval_gate.py", "check", "deploy", "/tmp/x")
+rc, out, _ = run(root12, "approval_gate.py", "check", "deploy", "/tmp/x")
 check("취소된 승인은 되살아나지 않는다", rc == 2 and '"approved": false' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
 
-# 12) mark_executed 는 표기가 달라도 실행 기록을 남긴다
-root12 = make_tree()
-c = sqlite3.connect(os.path.join(root12, "state", "keyring.db"))
+# 13) mark_executed 는 표기가 달라도 실행 기록을 남긴다
+root13 = make_tree()
+c = sqlite3.connect(os.path.join(root13, "state", "keyring.db"))
 c.execute("""CREATE TABLE IF NOT EXISTS approvals(
     request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
     title TEXT, state TEXT NOT NULL, decision TEXT,
@@ -247,13 +249,13 @@ c.execute("""CREATE TABLE IF NOT EXISTS approvals(
 c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at,answered_at) "
           "values('LEDGER','deploy','/tmp/ledger/','t','answered','승인',0,0)")
 c.commit(); c.close()
-rc, out, _ = run(root12, "approval_gate.py", "done", "deploy", "/tmp/ledger", "--result", "deploy ok")
-c = sqlite3.connect(os.path.join(root12, "state", "keyring.db"))
+rc, out, _ = run(root13, "approval_gate.py", "done", "deploy", "/tmp/ledger", "--result", "deploy ok")
+c = sqlite3.connect(os.path.join(root13, "state", "keyring.db"))
 ex = c.execute("select executed_at from approvals where request_id='LEDGER'").fetchone()[0]
 c.close()
 check("mark_executed 가 끝 슬래시 표기 차이를 넘어 기록한다", ex is not None, f"executed_at={ex} out={out[:150]}")
 
-for r in (root, root2, root3, root4, root5, root6, root7, root8, root9, root10, root11, root12):
+for r in (root, root2, root3, root4, root5, root7, root8, root9, root10, root11, root12, root13):
     shutil.rmtree(r, ignore_errors=True)
 
 print()

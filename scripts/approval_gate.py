@@ -298,6 +298,7 @@ def do_check(kind: str, target: str) -> int:
                              ensure_ascii=False))
             return 0
         # 답이 왔는지는 나이와 무관하게 먼저 본다. 오래된 질문에 뒤늦게 답이 와도 승인은 승인이다.
+        # 다만 이미 실행된 승인은 재사용하지 않는다(같은 이유).
         ok, ans = answer_of(rid)
         if ok and ans and executed_at_of(c, rid) is None:
             c.execute("update approvals set state='answered', decision=?, answered_at=? "
@@ -466,11 +467,11 @@ def do_run(request_id: str) -> int:
 # ---------------------------------------------------------------- misc
 def do_list() -> int:
     c = conn()
-    rows = c.execute("select request_id,kind,target,title,state,created_at,decision from approvals "
-                     "order by created_at desc limit 40").fetchall()
+    rows = c.execute("select request_id,kind,target,title,state,created_at,decision,executed_at "
+                     "from approvals order by created_at desc limit 40").fetchall()
     c.close()
     out = []
-    for rid, kind, target, title, state, created, decision in rows:
+    for rid, kind, target, title, state, created, decision, executed in rows:
         if state == "open":
             ok, ans = answer_of(rid)
             if ok and ans:
