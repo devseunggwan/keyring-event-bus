@@ -50,6 +50,24 @@ IMPACT = {
 
 
 # ---------------------------------------------------------------- DB
+def target_is_real(kind: str, target: str) -> bool:
+    """승인 질문을 올릴 만한 실제 대상인지 본다.
+
+    2026-12-13 사고: 테스트·임시 호출이 `/tmp/other` 같은 가짜 경로로 게이트를 부르자
+    q-keyring 에 실제 승인 스레드가 5개 생겼다(승관님 "이게 뭔 배포지?"). 없는 대상을
+    승인받으려 스레드를 만들지 않는다.
+    """
+    import re as _re
+    t = (target or "").strip()
+    if kind == "merge":
+        return bool(_re.fullmatch(r"PR-\d+", t))
+    if kind == "deploy":
+        return os.path.isdir(t)
+    if kind == "delete":
+        return os.path.exists(t)
+    return True
+
+
 def conn() -> sqlite3.Connection:
     c = sqlite3.connect(DB, timeout=15)
     c.execute("""CREATE TABLE IF NOT EXISTS approvals(
@@ -179,6 +197,12 @@ def do_request(kind: str, target: str, title: str, detail: str, options: list[st
                          ensure_ascii=False))
         c.close()
         return 0
+    if not target_is_real(kind, target):
+        c.close()
+        print(json.dumps({"request_id": None, "state": "unposted",
+                          "note": f"대상이 실제로 있지 않아 승인 질문을 올리지 않는다: {target}"},
+                         ensure_ascii=False))
+        return 2
     task_id = f"approval-{kind}-{target}-{int(time.time())}"
     try:
         rid = post_question(kind, target, title, detail, options, task_id)
@@ -229,6 +253,11 @@ def do_check(kind: str, target: str) -> int:
                              ensure_ascii=False))
             return 2
     c.close()
+    if not target_is_real(kind, target):
+        print(json.dumps({"approved": False, "request_id": None, "state": "unposted",
+                          "note": f"대상이 실제로 있지 않아 승인 질문을 올리지 않는다: {target}"},
+                         ensure_ascii=False))
+        return 2
     # 승인 이력이 아예 없다 → 질문을 자동으로 올리고 막는다.
     title = f"{kind} 승인 요청 — {target}"
     detail = ("이 행동은 되돌리기 어렵습니다. 승인은 이 스레드의 답으로만 인정됩니다. "
