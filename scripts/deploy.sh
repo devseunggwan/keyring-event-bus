@@ -116,11 +116,11 @@ restore_snapshot() {
   # 스냅샷에 없던 디렉터리(예: 배포가 새로 만든 scripts/)는 제거해 배포 전 레이아웃으로 되돌린다.
   for d in scripts bin conf docs skills hooks; do
     if [[ -e "$snap/$d" ]]; then
-      rm -rf "$TARGET/$d"
+      rm -rf "${TARGET:?}/$d"
       rsync -a "$snap/$d" "$TARGET/"
     else
       # 스냅샷에 없는 디렉터리는 배포가 추가한 것일 수 있으니 제거(원래 레이아웃 복원).
-      rm -rf "$TARGET/$d"
+      rm -rf "${TARGET:?}/$d"
     fi
   done
   for f in README.md VERSION ROUTER.md SESSION_START.md .env.example .gitignore; do
@@ -176,7 +176,7 @@ reconcile_bin() {
       [[ "$(readlink "$TARGET/bin")" == "scripts" ]] || ln -sfn scripts "$TARGET/bin"
     elif [[ -d "$TARGET/bin" ]]; then
       # 실제 디렉터리(레거시) → 스냅샷에 이미 보관됨. 심링크로 교체.
-      mv "$TARGET/bin" "$SNAP_DIR/legacy-bin.$(date +%s)" 2>/dev/null || rm -rf "$TARGET/bin"
+      mv "$TARGET/bin" "$SNAP_DIR/legacy-bin.$(date +%s)" 2>/dev/null || rm -rf "${TARGET:?}/bin"
       ln -sfn scripts "$TARGET/bin"
       log "bin/ → scripts/ 심링크로 교체(라이브 호환)"
     fi
