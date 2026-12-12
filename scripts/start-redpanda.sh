@@ -44,7 +44,7 @@ systemctl show -p MainPID --value "$UNIT" > "$PIDFILE" 2>/dev/null || true
 echo "started systemd unit $UNIT pid $(cat "$PIDFILE" 2>/dev/null)"
 
 # ready 대기 (최대 60초)
-for i in $(seq 1 60); do
+for _ in $(seq 1 60); do
   if timeout 5 rpk cluster health 2>/dev/null | grep -q "Healthy:.*true"; then
     echo "healthy"
     exit 0

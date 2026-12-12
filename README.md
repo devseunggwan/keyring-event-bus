@@ -7,7 +7,7 @@ out to Discord instead of being asked in a chat.
 
 ## Layout
 
-```
+```text
 scripts/          runtime scripts (pipeline, dispatch, router, bridge, recovery)
 hooks/            polling hooks: manifest.json + <role>/<name>/{impl.sh,spec.md}
 skills/           SKILL.md specs for the recurring workflows
@@ -23,7 +23,7 @@ and `logs/`, which `.gitignore` excludes.
 ## Topics
 
 | Topic | Key | Written by |
-|---|---|---|
+| --- | --- | --- |
 | `orchestration.tasks` | task_id | bridge, console |
 | `orchestration.triage` | task_id | `scripts/triage.sh` |
 | `orchestration.dispatch` | task_id | `scripts/dispatcher.py` |
@@ -61,8 +61,12 @@ See `docs/DEPLOY.md` for rollback and manual recovery.
 
 ```bash
 scripts/check_manifest.py     # manifest/schema/skills/hook invariants
-tests/run.sh                  # manifest check + shell syntax + python compile
+scripts/lint.sh               # ruff, shellcheck, gitleaks (+ advisory markdownlint, mypy)
+tests/run.sh                  # manifest check + lint + shell syntax + python compile
 ```
+
+No GitHub Actions run on this repo; `tests/run.sh` is the gate before a PR
+(see `CONTRIBUTING.md`).
 
 `scripts/cron_task.py` lets a scheduled job put a task on the bus instead of
 waking the console directly (`router.sh cron-task`). Do **not** use it for the
@@ -71,8 +75,9 @@ See `docs/OPERATIONS.md` (cron → bus glue) and `docs/cron-task-example.md`.
 
 ## Security
 
-- The bot token is read from a file into the environment only. It never appears
-  in the repo, logs, or process arguments.
+- The bot token is read from a file outside the checkout and never appears in
+  the repo or the logs. It is visible in process arguments while some commands
+  run; see `SECURITY.md`.
 - `state/`, `logs/`, `redpanda-data/`, `redpanda-coredump/`, `lib/` and `*.env`
   are runtime artifacts and secrets, excluded by `.gitignore`.
 

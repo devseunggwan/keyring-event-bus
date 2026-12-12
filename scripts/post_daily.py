@@ -197,10 +197,13 @@ def chunks(text: str, limit: int = LIMIT) -> list[str]:
     for line in text.splitlines(True):
         while len(line) > limit:
             if buf:
-                out.append(buf); buf = ""
-            out.append(line[:limit]); line = line[limit:]
+                out.append(buf)
+                buf = ""
+            out.append(line[:limit])
+            line = line[limit:]
         if len(buf) + len(line) > limit:
-            out.append(buf); buf = ""
+            out.append(buf)
+            buf = ""
         buf += line
     if buf:
         out.append(buf)

@@ -1,0 +1,21 @@
+# markdownlint configuration (markdownlint-cli2 auto-discovers this file).
+#
+# scripts/lint.sh runs markdownlint on the markdown files changed against
+# origin/main, as an advisory step: findings print but do not fail the run.
+#
+# Only rules the repo intentionally and pervasively diverges from are
+# disabled; everything else stays at markdownlint defaults.
+
+default: true
+
+# Docs (tables, prose, specs) use long lines by design.
+MD013: false
+
+# SKILL.md and spec.md files repeat section headings by template.
+MD024: false
+
+# Some docs open with frontmatter or an intro sentence rather than a heading.
+MD041: false
+
+# A few docs use intentional inline HTML (<details>, <br>).
+MD033: false

@@ -7,7 +7,6 @@
 set -euo pipefail
 export RPK_BROKERS="${RPK_BROKERS:-127.0.0.1:9092}"
 ROOT="${KEYRING_BUS_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-BIN="$ROOT/scripts"
 OUT="$("$ROOT/scripts/triage.sh" 2>&1 || true)"
 echo "$OUT"
 DOUT="$(python3 "$ROOT/scripts/dispatcher.py" 2>&1 || true)"

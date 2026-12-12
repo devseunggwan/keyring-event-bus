@@ -24,7 +24,6 @@ import threading
 from datetime import datetime, timezone, timedelta
 from urllib.parse import quote
 
-import websockets
 from websockets.asyncio.client import connect
 
 # 순수 판정 로직은 같은 폴더의 decision_lifecycle.py 에 있다(브로커·디스코드 없이 테스트 가능).
@@ -65,7 +64,8 @@ KST = timezone(timedelta(hours=9))
 DELETE_AFTER_SECS = 90
 THREAD_CLEANUP_SECS = 300   # 답 반영(또는 결과 답장) 후 스레드 정리까지 유예 (5분)
 THREAD_ARCHIVE_DURATION = 10080  # 스레드 아카이브 유지(7일) — 삭제 대신 접기만
-THREAD_RESULT_HOLD_MAX_SECS = 1800   # 답한 뒤 결과 답장을 기다리는 최대 보관(30분). 넘으면 그냥 정리.
+THREAD_RESULT_HOLD_MAX_SECS = 300    # 답한 뒤 5분 안에 정리한다(승관님 2026-12-12 지시).
+                                     # 결과가 늦게 와도 스레드는 삭제가 아니라 아카이브라 다시 열어 답장한다.
 CHANNEL_SWEEP_INTERVAL = 1800   # q-keyring 채널 주기 청소 간격 (30분)
 CHANNEL_KEEP_SECS = 86400       # 봇 메시지 보존 기간 (24시간)
 SWEEP_MAX_DELETE = 50           # 한 번 청소에서 지울 최대 개수 (레이트리밋 방지)
@@ -611,7 +611,6 @@ def parse_context(text: str) -> tuple[str, dict]:
         ctx["options"] = [{"label": o.split(":", 1)[0].strip(),
                            "impact": o.split(":", 1)[1].strip()} if ":" in o else {"label": o}
                           for o in opts]
-    goal = "\n".join(goal_prefix + goal_lines).strip() or title
     # [2026-12-05 22:20 「지금 수정」 확정] 원하는 것(goal_prefix) 값이 버려지지 않게 ctx 로 노출.
     # 원하는 것이 있으면 그것을, 없으면 나머지 goal 텍스트를 ctx["goal"] 로 남긴다.
     if goal_prefix:
@@ -1619,7 +1618,6 @@ def _reply_result_sync(state: dict) -> None:
             continue
         now = int(time.time())
         matched_key, is_suffix, from_questions = _resolve_request(state, tid, now)
-        is_request_like = tid.startswith("req-") or tid.startswith("test-") or tid.startswith("e2e-")
         # 질문(questions) 매칭은 접두사와 무관하게 살린다. publish-request 는 접두사 없는
         # request_id/task_id 도 받으므로, 접두사 검사로만 거르면 그런 결정 질문의 결과가
         # 조용히 유실된다(오프셋만 전진). 일반 요청은 기존대로 접두사를 요구한다.
@@ -1726,9 +1724,25 @@ def _reply_result_sync(state: dict) -> None:
                 thread_q_meta = q_meta
                 parent_ch = state.get("channel_id") or q_meta.get("parent_id")
                 _ensure_thread_open(target_ch)
+            elif from_questions and q_meta and q_meta.get("thread_id"):
+                # 질문 스레드가 이미 정리(아카이브)됐다. 삭제가 아니라 접기만 했으므로 다시 열어
+                # 결과를 답장한다 — 5분 뒤 정리해도 늦게 온 결과가 사라지지 않게(승관님 지시).
+                target_ch = q_meta["thread_id"]
+                thread_q_meta = q_meta
+                parent_ch = state.get("channel_id") or q_meta.get("parent_id")
+                code, _ = api("PATCH", f"/channels/{target_ch}", {"archived": False})
+                if code not in (200, 204):
+                    print(f"skip result reply {tid}: cannot reopen archived thread {target_ch} ({code})",
+                          flush=True)
+                    replied.append(key)
+                    state["replied_results"] = replied[-500:]
+                    offs[part] = nxt
+                    save_state(state)
+                    continue
+                print(f"reopened archived question thread {target_ch} for late result {tid}", flush=True)
             elif from_questions:
-                # 결정 질문인데 스레드가 없다(정리됨/옛 기록) → 답장할 곳이 없다. 로그만.
-                print(f"skip result reply {tid}: question {matched_key} has no live thread "
+                # 결정 질문인데 스레드 자체가 없다(옛 기록) → 답장할 곳이 없다. 로그만.
+                print(f"skip result reply {tid}: question {matched_key} has no thread "
                       f"(cleaned={bool(q_meta and q_meta.get('cleaned'))})", flush=True)
                 replied.append(key)
                 state["replied_results"] = replied[-500:]
@@ -1779,7 +1793,6 @@ def _reply_result_sync(state: dict) -> None:
         partial = None     # #7: 일부 조각만 전달됨 → 미전송 조각을 다음 폴로 미룸(답장 완료 처리 금지)
         if messages:
             failed_post = False
-            failed_mi = -1
             for mi, embeds in enumerate(messages):
                 # 확인 버튼은 조각을 다 올린 뒤 첫 메시지에 PATCH 로 붙인다(#2):
                 # 게시 도중 클릭이 와도 result_msgs 가 이미 완전한 묶음을 갖고 있다.
@@ -1796,7 +1809,6 @@ def _reply_result_sync(state: dict) -> None:
                 print(f"replied result {tid} -> {mcode} (thread {target_ch}, embed msg {mi})", flush=True)
                 if mcode not in (200, 201) or not isinstance(mmsg, dict) or not mmsg.get("id"):
                     failed_post = True
-                    failed_mi = mi
                     retryable = rl or mcode == 429 or (isinstance(mcode, int) and mcode >= 500)
                     break
                 sent_ids.append(str(mmsg["id"]))

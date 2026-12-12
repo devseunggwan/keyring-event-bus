@@ -81,7 +81,7 @@ def check_missing_results() -> None:
                         os.path.join(ROOT, "state"), "missing_results.json")
     try:
         d = json.load(open(snap))
-    except Exception as e:
+    except Exception:
         if rc != 0:
             add("warn", "results", f"결과 누락 점검 실행 실패 rc={rc}", "missing_result_scan.py 직접 실행")
         return
@@ -112,8 +112,16 @@ def check_orphans() -> None:
                 ts = float(rec.get("ts") or 0)
             except Exception:
                 continue
-            if ts >= cutoff:
-                today_n += 1
+            if ts < cutoff:
+                continue
+            # 테스트·e2e·프로브 결과는 정상 폐기 대상이다(레포 규칙). 하네스 경보에서 뺀다.
+            tid = str(rec.get("task_id") or "")
+            if tid.startswith(("test-", "e2e-", "probe-", "smoke-", "audit-", "verify-")):
+                continue
+            # task_id 도 결과 본문도 없는 빈 레코드는 라우팅 실패가 아니라 잡음이다.
+            if not tid and not (rec.get("result") or {}):
+                continue
+            today_n += 1
     except Exception:
         pass
     if today_n > 0:
@@ -233,7 +241,25 @@ def check_cron_roster() -> None:
             "그 크론이 결과를 cron_digest_add.sh 로 남기는지, 실제로 도는지 확인")
 
 
-# 9) 크론 명부 요약(문제 없어도 항상 한 줄)
+# 9) 승인 실행 원장: 승인됐는데 실행 안 된 항목(대화가 없어도 여기서 잡힌다)
+def check_pending_approvals() -> None:
+    try:
+        sys.path.insert(0, HERE)
+        import approval_gate
+        items = approval_gate.pending_executions(older_than_secs=600)
+    except Exception as e:
+        add("warn", "approval", f"승인 원장 조회 실패: {e}", "")
+        return
+    if not items:
+        return
+    for it in items[:5]:
+        mins = int(it.get("age_min") or 0)
+        add("warn", "approval",
+            f"승인됐는데 {mins}분째 실행 안 됨: {it['kind']} {it['target']} ({it['decision']})",
+            "approval_executor.py 가 자동 실행한다(merge/deploy). delete·external-send 는 사람이 처리")
+
+
+# 10) 크론 명부 요약(문제 없어도 항상 한 줄)
 def roster_summary() -> str:
     try:
         sys.path.insert(0, HERE)
@@ -252,7 +278,7 @@ def main() -> int:
     checker_failed = False
     for fn in (check_procs, check_missing_results, check_orphans,
                check_dispatch_failures, check_db, check_lag, check_bridge_errors,
-               check_cron_roster):
+               check_cron_roster, check_pending_approvals):
         try:
             fn()
         except Exception as e:

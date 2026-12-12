@@ -16,6 +16,9 @@
   approval_gate.py check   <kind> <target>            # 0=승인됨, 2=미승인(자동으로 질문 게시)
   approval_gate.py list                                # 대기 중 승인
   approval_gate.py show    <request_id>
+  approval_gate.py done    <kind> <target> [--result '...']   # 실행됨 기록
+  approval_gate.py pending [--older-than-secs N]              # 승인됐는데 실행 안 된 것
+  approval_gate.py run     <request_id>                        # 승인된 항목 실제 실행
 
 kind 예: merge, deploy, delete, external-send
 target 예: PR 번호, 배포 대상, 삭제 경로
@@ -31,10 +34,13 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-DB = os.path.join(ROOT, "state", "keyring.db")
+DB = os.environ.get("APPROVAL_DB") or os.path.join(ROOT, "state", "keyring.db")
 BRIDGE_STATE = os.path.join(ROOT, "state", "discord_bridge.json")
 ROUTER = os.environ.get("APPROVAL_ROUTER") or os.path.join(ROOT, "scripts", "router.sh")
 TTL_SECS = int(os.environ.get("APPROVAL_TTL_SECS", str(24 * 3600)))
+# 같은 승인을 자동 재시도하는 최대 횟수. 브랜치 보호·리뷰 요청 변경처럼 재시도로 풀리지 않는
+# 실패를 5분마다 무한 반복하지 않게 한다(2026-12-13 PR #40 실사례).
+MAX_ATTEMPTS = int(os.environ.get("APPROVAL_MAX_ATTEMPTS", "3"))
 IMPACT = {
     "승인": "승인하면 바로 실행합니다(되돌리려면 후속 작업이 필요합니다).",
     "보류": "실행하지 않고 대기합니다. 나중에 다시 물을 수 있습니다.",
@@ -82,6 +88,34 @@ def target_candidates(target: str) -> list[str]:
     return cands
 
 
+def target_is_real(kind: str, target: str) -> bool:
+    """승인 질문을 올릴 만한 실제 대상인지 본다.
+
+    2026-12-13 사고: 테스트·임시 호출이 `/tmp/other` 같은 가짜 경로로 게이트를 부르자
+    q-keyring 에 실제 승인 스레드가 5개 생겼다(승관님 "이게 뭔 배포지?"). 없는 대상을
+    승인받으려 스레드를 만들지 않는다.
+    """
+    import re as _re
+    t = (target or "").strip()
+    if kind == "merge":
+        return bool(_re.fullmatch(r"PR-\d+", t))
+    if kind == "deploy":
+        return os.path.isdir(t)
+    if kind == "delete":
+        return os.path.exists(t)
+    return True
+
+
+def executed_at_of(c: sqlite3.Connection, request_id: str):
+    """승인 실행 원장의 executed_at(없으면 None). 열이 없는 옛 DB 는 None 으로 본다."""
+    try:
+        row = c.execute("select executed_at from approvals where request_id=?",
+                        (request_id,)).fetchone()
+        return row[0] if row else None
+    except sqlite3.OperationalError:
+        return None
+
+
 def conn() -> sqlite3.Connection:
     c = sqlite3.connect(DB, timeout=15)
     c.execute("""CREATE TABLE IF NOT EXISTS approvals(
@@ -92,8 +126,18 @@ def conn() -> sqlite3.Connection:
         state      TEXT NOT NULL,
         decision   TEXT,
         created_at INTEGER,
-        answered_at INTEGER
+        answered_at INTEGER,
+        executed_at INTEGER,
+        exec_result TEXT,
+        attempts    INTEGER NOT NULL DEFAULT 0,
+        last_error  TEXT
     )""")
+    # 기존 DB(승인 원장 초기 버전)에 컬럼이 없으면 더한다 — 마이그레이션 없이도 동작.
+    have = {r[1] for r in c.execute("PRAGMA table_info(approvals)")}
+    for col, typ in (("executed_at", "INTEGER"), ("exec_result", "TEXT"),
+                     ("attempts", "INTEGER NOT NULL DEFAULT 0"), ("last_error", "TEXT")):
+        if col not in have:
+            c.execute(f"ALTER TABLE approvals ADD COLUMN {col} {typ}")
     c.execute("CREATE INDEX IF NOT EXISTS ix_approvals_lookup ON approvals(kind, target, state)")
     c.commit()
     return c
@@ -165,8 +209,8 @@ def post_question(kind: str, target: str, title: str, detail: str,
         "title": title,
         "why": detail,
         "facts": [f"종류: {kind}", f"대상: {target}"],
-        "options": [{"label": l, "impact": IMPACT.get(l, "이 스레드의 답대로 진행합니다.")}
-                    for l in labels],
+        "options": [{"label": label, "impact": IMPACT.get(label, "이 스레드의 답대로 진행합니다.")}
+                    for label in labels],
         "recommended": labels[0],
         "if_no_decision": "승인 전에는 실행하지 않습니다.",
         "session": "approval-gate",
@@ -195,7 +239,8 @@ def do_request(kind: str, target: str, title: str, detail: str, options: list[st
         if ok:
             c.execute("update approvals set state='answered', decision=?, answered_at=? "
                       "where request_id=?", (ans, int(time.time()), row[0]))
-            c.commit(); c.close()
+            c.commit()
+            c.close()
             print(json.dumps({"request_id": row[0], "state": "answered", "decision": ans},
                              ensure_ascii=False))
             return 0
@@ -204,6 +249,12 @@ def do_request(kind: str, target: str, title: str, detail: str, options: list[st
                          ensure_ascii=False))
         c.close()
         return 0
+    if not target_is_real(kind, target):
+        c.close()
+        print(json.dumps({"request_id": None, "state": "unposted",
+                          "note": f"대상이 실제로 있지 않아 승인 질문을 올리지 않는다: {target}"},
+                         ensure_ascii=False))
+        return 2
     task_id = f"approval-{kind}-{target}-{int(time.time())}"
     try:
         rid = post_question(kind, target, title, detail, options, task_id)
@@ -215,7 +266,8 @@ def do_request(kind: str, target: str, title: str, detail: str, options: list[st
         return 2
     c.execute("insert or replace into approvals(request_id,kind,target,title,state,created_at) "
               "values(?,?,?,?, 'open', ?)", (rid, kind, target, title, int(time.time())))
-    c.commit(); c.close()
+    c.commit()
+    c.close()
     print(json.dumps({"request_id": rid, "state": "open",
                       "note": "q-keyring 스레드에 결정 질문을 올렸다"}, ensure_ascii=False))
     return 0
@@ -233,17 +285,22 @@ def do_check(kind: str, target: str) -> int:
                      (kind, *cands)).fetchall()
     for rid, state, created, stored in rows:
         # 표에 이미 승인으로 기록된 건은 브리지 상태가 정리돼도 인정한다.
+        # 단, **이미 실행된 승인은 다시 쓰지 않는다.** 대상 문자열만 같으면 승인이 무기한
+        # 유효해져, 어제 승인 하나로 오늘 배포가 새 승인 없이 통과했다(2026-12-13 발견).
         if state == "answered" and (stored or "").strip():
+            if executed_at_of(c, rid) is not None:
+                continue  # 실행 완료된 승인 — 다음 후보를 본다
             c.close()
             print(json.dumps({"approved": True, "request_id": rid, "decision": stored},
                              ensure_ascii=False))
             return 0
         # 답이 왔는지는 나이와 무관하게 먼저 본다. 오래된 질문에 뒤늦게 답이 와도 승인은 승인이다.
         ok, ans = answer_of(rid)
-        if ok and ans:
+        if ok and ans and executed_at_of(c, rid) is None:
             c.execute("update approvals set state='answered', decision=?, answered_at=? "
                       "where request_id=?", (ans, int(time.time()), rid))
-            c.commit(); c.close()
+            c.commit()
+            c.close()
             print(json.dumps({"approved": True, "request_id": rid, "decision": ans},
                              ensure_ascii=False))
             return 0
@@ -255,6 +312,11 @@ def do_check(kind: str, target: str) -> int:
                              ensure_ascii=False))
             return 2
     c.close()
+    if not target_is_real(kind, target):
+        print(json.dumps({"approved": False, "request_id": None, "state": "unposted",
+                          "note": f"대상이 실제로 있지 않아 승인 질문을 올리지 않는다: {target}"},
+                         ensure_ascii=False))
+        return 2
     # 승인 이력이 아예 없다 → 질문을 자동으로 올리고 막는다.
     title = f"{kind} 승인 요청 — {target}"
     detail = ("이 행동은 되돌리기 어렵습니다. 승인은 이 스레드의 답으로만 인정됩니다. "
@@ -272,10 +334,128 @@ def do_check(kind: str, target: str) -> int:
     c = conn()
     c.execute("insert or replace into approvals(request_id,kind,target,title,state,created_at) "
               "values(?,?,?,?, ?, ?)", (rid, kind, target, title, state, int(time.time())))
-    c.commit(); c.close()
+    c.commit()
+    c.close()
     print(json.dumps({"approved": False, "request_id": rid, "state": state, "note": note},
                      ensure_ascii=False))
     return 2
+
+
+# ------------------------------------------------------- execution ledger
+# 승인은 디스코드 답으로 생기지만, **그 승인이 실제로 실행됐는지**는 아무도 안 남겼다.
+# 2026-12-12 실사고: PR #36·#39·#41 승인이 11:5x 에 착지했는데 실행 흔적이 없어
+# 12시간 동안 open 인 채로 멈춰 있었다(감시 훅이 낡은 파일을 읽어 못 깨움).
+# 그래서 승인 표에 실행 기록(executed_at·exec_result)을 남기고, 실행 안 된 승인을
+# 크론이 훑어 대신 실행한다. 대화 컨텍스트가 날아가도 승인된 일은 굴러간다.
+
+def mark_executed(kind: str, target: str, result: str) -> int:
+    """가장 최근에 승인된 그 대상의 승인을 '실행됨'으로 기록한다."""
+    target = (target or "").strip()
+    c = conn()
+    row = c.execute("select request_id from approvals where kind=? and target=? and state='answered' "
+                    "and executed_at is null order by answered_at desc, created_at desc limit 1",
+                    (kind, target)).fetchone()
+    if not row:
+        c.close()
+        print(json.dumps({"marked": False, "note": "실행 기록할 승인이 없다"}, ensure_ascii=False))
+        return 0
+    c.execute("update approvals set executed_at=?, exec_result=? where request_id=?",
+              (int(time.time()), result[:2000], row[0]))
+    c.commit(); c.close()
+    print(json.dumps({"marked": True, "request_id": row[0]}, ensure_ascii=False))
+    return 0
+
+
+def pending_executions(older_than_secs: int = 0) -> list[dict]:
+    """승인은 났는데 실행 기록이 없는 항목(오래된 것부터)."""
+    c = conn()
+    cutoff = int(time.time()) - older_than_secs
+    rows = c.execute(
+        "select request_id, kind, target, title, decision, answered_at, "
+        "coalesce(attempts,0), last_error from approvals "
+        "where state='answered' and executed_at is null "
+        "and (answered_at is null or answered_at <= ?) order by answered_at",
+        (cutoff,)).fetchall()
+    c.close()
+    return [{"request_id": r[0], "kind": r[1], "target": r[2], "title": r[3],
+             "decision": r[4], "answered_at": r[5], "attempts": r[6],
+             "last_error": r[7],
+             "age_min": round((time.time() - (r[5] or 0)) / 60, 1)} for r in rows]
+
+
+def do_pending(older_than_secs: int) -> int:
+    items = pending_executions(older_than_secs)
+    print(json.dumps({"pending": items, "count": len(items)}, ensure_ascii=False, indent=1))
+    return 0
+
+
+# 실행기가 아는 종류만 실행한다. 모르는 kind/target 은 건드리지 않고 보고만 한다.
+EXECUTABLE = {"merge": r"^PR-\d+$", "deploy": r"^(/|~)"}
+
+
+def do_run(request_id: str) -> int:
+    """승인된 항목 하나를 실제로 실행하고 결과를 기록한다.
+
+    merge → merge_pr.sh <번호>   (그 스크립트가 게이트를 다시 확인한다)
+    deploy → deploy.sh --repo <격리클론> --target <경로>
+    그 밖의 kind(delete·external-send)는 자동 실행하지 않는다 — 되돌릴 수 없어서
+    사람이 그 자리에서 봐야 한다. pending 으로 남겨 사람이 처리한다.
+    """
+    import re
+    c = conn()
+    row = c.execute("select kind, target, state, decision from approvals where request_id=?",
+                    (request_id,)).fetchone()
+    c.close()
+    if not row:
+        print(json.dumps({"ran": False, "error": "없는 승인"}, ensure_ascii=False)); return 1
+    kind, target, state, decision = row
+    if state != "answered":
+        print(json.dumps({"ran": False, "error": f"아직 승인 아님(state={state})"}, ensure_ascii=False)); return 1
+    # 재시도 한도: 브랜치 보호·리뷰 요청 변경처럼 재시도로 안 풀리는 실패를 무한 반복하지 않는다.
+    c = conn()
+    att = c.execute("select coalesce(attempts,0) from approvals where request_id=?",
+                    (request_id,)).fetchone()
+    c.close()
+    attempts = (att[0] if att else 0)
+    if attempts >= MAX_ATTEMPTS:
+        print(json.dumps({"ran": False, "exhausted": True,
+                          "note": f"{MAX_ATTEMPTS}회 실패 — 자동 재시도 중단, 사람이 처리해야 한다",
+                          "kind": kind, "target": target}, ensure_ascii=False))
+        return 0
+    pat = EXECUTABLE.get(kind)
+    if not pat or not re.match(pat, target or ""):
+        print(json.dumps({"ran": False, "skipped": True,
+                          "note": f"{kind}/{target} 는 자동 실행 대상이 아니다 — 사람이 처리"},
+                         ensure_ascii=False))
+        return 0
+    if kind == "merge":
+        pr = target.split("-", 1)[1]
+        cmd = [os.path.join(ROOT, "scripts", "merge_pr.sh"), pr]
+    else:
+        cmd = [os.path.join(ROOT, "scripts", "deploy.sh"),
+               "--repo", os.environ.get("KEYRING_REPO_DIR", os.path.expanduser("~/workspace/pr-result-parent-channel")),
+               "--target", os.path.expanduser(target)]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        out = ((p.stdout or "") + (p.stderr or "")).strip()
+        ok = p.returncode == 0 and "merged: True" in out if kind == "merge" else p.returncode == 0
+    except Exception as e:
+        ok, out = False, f"실행 실패: {e}"
+    c = conn()
+    if ok:
+        c.execute("update approvals set executed_at=?, exec_result=? where request_id=?",
+                  (int(time.time()), out[-2000:], request_id))
+    else:
+        c.execute("update approvals set exec_result=?, attempts=coalesce(attempts,0)+1, "
+                  "last_error=? where request_id=?",
+                  ("실패(" + str(attempts + 1) + "/" + str(MAX_ATTEMPTS) + "): " + out[-1800:],
+                   out[-500:], request_id))
+    c.commit(); c.close()
+    print(json.dumps({"ran": True, "ok": ok, "kind": kind, "target": target,
+                      "attempt": attempts + 1, "max_attempts": MAX_ATTEMPTS,
+                      "exhausted": (not ok) and (attempts + 1 >= MAX_ATTEMPTS),
+                      "output": out[-800:]}, ensure_ascii=False))
+    return 0 if ok else 1
 
 
 # ---------------------------------------------------------------- misc
@@ -292,6 +472,7 @@ def do_list() -> int:
                 state, decision = "answered", ans
         out.append({"request_id": rid, "kind": kind, "target": target, "title": title,
                     "state": state, "decision": decision,
+                    "executed": bool(executed),
                     "age_min": round((time.time() - (created or 0)) / 60, 1)})
     print(json.dumps({"approvals": out}, ensure_ascii=False, indent=1))
     return 0
@@ -314,9 +495,11 @@ def main() -> int:
         i = 0
         while i < len(args):
             if args[i] == "--detail" and i + 1 < len(args):
-                detail = args[i + 1]; i += 2
+                detail = args[i + 1]
+                i += 2
             elif args[i] == "--option" and i + 1 < len(args):
-                options.append(args[i + 1]); i += 2
+                options.append(args[i + 1])
+                i += 2
             else:
                 i += 1
         return do_request(kind, target, title, detail, options)
@@ -327,6 +510,46 @@ def main() -> int:
         return do_check(sys.argv[2], sys.argv[3])
     if cmd == "show":
         return do_list()
+    if cmd == "done":
+        if len(sys.argv) < 4:
+            print("usage: approval_gate.py done <kind> <target> [--result '...']")
+            return 1
+        res = ""
+        if "--result" in sys.argv:
+            i = sys.argv.index("--result")
+            res = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
+        return mark_executed(sys.argv[2], sys.argv[3], res)
+    if cmd == "pending":
+        secs = 0
+        if "--older-than-secs" in sys.argv:
+            i = sys.argv.index("--older-than-secs")
+            secs = int(sys.argv[i + 1])
+        return do_pending(secs)
+    if cmd == "note":
+        if len(sys.argv) < 3:
+            print("usage: approval_gate.py note <request_id> [--append '<text>']")
+            return 1
+        txt = ""
+        if "--append" in sys.argv:
+            i = sys.argv.index("--append")
+            txt = sys.argv[i + 1] if i + 1 < len(sys.argv) else ""
+        c = conn()
+        row = c.execute("select last_error from approvals where request_id=?",
+                        (sys.argv[2],)).fetchone()
+        if not row:
+            c.close()
+            print(json.dumps({"noted": False, "error": "없는 승인"}, ensure_ascii=False)); return 1
+        prev = row[0] or ""
+        new = (prev + (" | " if prev else "") + txt)[:2000]
+        c.execute("update approvals set last_error=? where request_id=?", (new, sys.argv[2]))
+        c.commit(); c.close()
+        print(json.dumps({"noted": True, "last_error": new}, ensure_ascii=False))
+        return 0
+    if cmd == "run":
+        if len(sys.argv) < 3:
+            print("usage: approval_gate.py run <request_id>")
+            return 1
+        return do_run(sys.argv[2])
     print(__doc__)
     return 1
 

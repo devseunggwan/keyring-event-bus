@@ -1,0 +1,7 @@
+# Gitleaks configuration.
+#
+# Uses the upstream default ruleset. scripts/lint.sh runs `gitleaks git` over
+# the full history. If a test ever has to embed a synthetic secret, allowlist
+# that one test file here with a comment saying why, never a directory.
+[extend]
+useDefault = true

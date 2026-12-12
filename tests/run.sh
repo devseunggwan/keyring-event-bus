@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Run every check that needs no broker: manifest/skill invariants, shell
-# syntax, python compile, and root-path resolution.
+# Run every check that needs no broker: manifest/skill invariants, static
+# lint (scripts/lint.sh), shell syntax, python compile, and root-path resolution.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -9,6 +9,9 @@ fail=0
 
 echo "== manifest"
 python3 scripts/check_manifest.py || fail=1
+
+echo "== lint"
+bash scripts/lint.sh || fail=1
 
 echo "== shell syntax"
 while IFS= read -r f; do
@@ -50,6 +53,7 @@ bash tests/record_dispatch_status_test.sh || fail=1
 
 echo "== approval gate (미승인 차단·디스코드 답 승인, no broker)"
 python3 tests/approval_gate_test.py || fail=1
+python3 tests/approval_ledger_test.py || fail=1
 
 echo "== state_db (WAL·DB lock·멱등·마이그레이션, no broker)"
 python3 tests/state_db_test.py || fail=1

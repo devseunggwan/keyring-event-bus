@@ -1,0 +1,18 @@
+# ShellCheck configuration for the shell sources.
+#
+# Gate level is `warning`, passed on the command line by scripts/lint.sh, which
+# lints tracked *.sh files in two invocations:
+#
+#   runtime (everything outside tests/) - no rule exclusions.
+#   tests/                              - --exclude=SC2154,SC2034.
+#
+# No repo-wide disables live here. A .shellcheckrc applies from the invocation
+# directory with no per-subdirectory inheritance, so the test-only exclusions
+# are scoped on the tests/ command line instead:
+#
+#   SC2154 - "var is referenced but not assigned": test scripts source shared
+#            helpers that define vars indirectly.
+#   SC2034 - "var appears unused": test scaffolding assigns capture vars that
+#            are asserted on conditionally or kept for readability.
+#
+# Runtime findings are fixed in the code, not disabled.

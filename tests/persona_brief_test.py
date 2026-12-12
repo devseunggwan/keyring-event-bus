@@ -250,7 +250,6 @@ check("verify: names unexpected role block",
       any("지정되지 않았는데 역할 블록" in p for p in _probs4), str(_probs4))
 
 # CLI --verify 종료코드: 파일 없음 → 3
-import tempfile as _tf
 rc_missing = brief.main(["--render", json.dumps(_ev), "--verify", "/tmp/definitely_missing_brief.md"])
 check("verify CLI: missing file exit 3", rc_missing == 3, f"rc={rc_missing}")
 

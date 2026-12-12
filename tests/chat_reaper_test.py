@@ -22,7 +22,9 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import subprocess
 import sys
+import tempfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 spec = importlib.util.spec_from_file_location(
@@ -160,8 +162,6 @@ check("(j) dispatched 매핑 우선 → chat-J ready", ["chat-J"], ready_chats(r
 # 통합 테스트: 실제 main() 을 파일 모드로 돌려 영속 store·재실행·pruning·마이그레이션·
 # 최종 held veto 를 검증한다(CodeRabbit nitpick 반영). 임시 state 디렉터리에서 실행.
 # ================================================================
-import tempfile
-import subprocess
 
 SCRIPT = os.path.join(ROOT, "scripts", "chat_reaper.py")
 

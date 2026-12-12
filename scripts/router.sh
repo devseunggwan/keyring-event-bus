@@ -28,7 +28,6 @@ set -euo pipefail
 
 export RPK_BROKERS="${RPK_BROKERS:-127.0.0.1:9092}"
 ROOT="${KEYRING_BUS_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-STATE="$ROOT/state"
 
 cmd="${1:-}"; shift || true
 
