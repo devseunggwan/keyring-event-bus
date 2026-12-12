@@ -219,7 +219,41 @@ json.dump({"questions": {}}, open(os.path.join(root10, "state", "discord_bridge.
 rc, out, _ = run(root10, "approval_gate.py", "check", "deploy", "/tmp")
 check("실행된 승인은 재사용되지 않는다", rc == 2 and '"approved": false' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
 
-for r in (root, root2, root3, root4, root5, root6, root7, root8, root9, root10):
+
+# 11) 취소된 승인은 브리지에 옛 답이 남아 있어도 되살아나지 않는다
+root11 = make_tree()
+c = sqlite3.connect(os.path.join(root11, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER, executed_at INTEGER, exec_result TEXT)""")
+c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at,answered_at) "
+          "values('CANCEL','deploy','/tmp/x','t','cancelled',NULL,0,0)")
+c.commit()
+c.execute("CREATE TABLE IF NOT EXISTS bridge_state(name TEXT PRIMARY KEY, json TEXT, updated_at INTEGER)")
+c.execute("insert or replace into bridge_state(name,json) values('bridge',?)",
+          (json.dumps({"questions": {"CANCEL": {"decision": "승인", "title": "t"}}}),))
+c.commit(); c.close()
+rc, out, _ = run(root11, "approval_gate.py", "check", "deploy", "/tmp/x")
+check("취소된 승인은 되살아나지 않는다", rc == 2 and '"approved": false' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
+
+# 12) mark_executed 는 표기가 달라도 실행 기록을 남긴다
+root12 = make_tree()
+c = sqlite3.connect(os.path.join(root12, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER, executed_at INTEGER, exec_result TEXT)""")
+c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at,answered_at) "
+          "values('LEDGER','deploy','/tmp/ledger/','t','answered','승인',0,0)")
+c.commit(); c.close()
+rc, out, _ = run(root12, "approval_gate.py", "done", "deploy", "/tmp/ledger", "--result", "deploy ok")
+c = sqlite3.connect(os.path.join(root12, "state", "keyring.db"))
+ex = c.execute("select executed_at from approvals where request_id='LEDGER'").fetchone()[0]
+c.close()
+check("mark_executed 가 끝 슬래시 표기 차이를 넘어 기록한다", ex is not None, f"executed_at={ex} out={out[:150]}")
+
+for r in (root, root2, root3, root4, root5, root6, root7, root8, root9, root10, root11, root12):
     shutil.rmtree(r, ignore_errors=True)
 
 print()

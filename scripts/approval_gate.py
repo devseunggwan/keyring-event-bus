@@ -284,6 +284,9 @@ def do_check(kind: str, target: str) -> int:
                      f"case state when 'answered' then 0 else 1 end, created_at desc",
                      (kind, *cands)).fetchall()
     for rid, state, created, stored in rows:
+        # 취소·만료된 승인은 브리지에 옛 답이 남아 있어도 되살리지 않는다.
+        if state in ("cancelled", "expired"):
+            continue
         # 표에 이미 승인으로 기록된 건은 브리지 상태가 정리돼도 인정한다.
         # 단, **이미 실행된 승인은 다시 쓰지 않는다.** 대상 문자열만 같으면 승인이 무기한
         # 유효해져, 어제 승인 하나로 오늘 배포가 새 승인 없이 통과했다(2026-12-13 발견).
@@ -350,11 +353,13 @@ def do_check(kind: str, target: str) -> int:
 
 def mark_executed(kind: str, target: str, result: str) -> int:
     """가장 최근에 승인된 그 대상의 승인을 '실행됨'으로 기록한다."""
-    target = (target or "").strip()
+    cands = target_candidates(target)
+    marks = ",".join("?" for _ in cands)
     c = conn()
-    row = c.execute("select request_id from approvals where kind=? and target=? and state='answered' "
-                    "and executed_at is null order by answered_at desc, created_at desc limit 1",
-                    (kind, target)).fetchone()
+    row = c.execute(f"select request_id from approvals where kind=? and target in ({marks}) "
+                    f"and state='answered' and executed_at is null "
+                    f"order by answered_at desc, created_at desc limit 1",
+                    (kind, *cands)).fetchone()
     if not row:
         c.close()
         print(json.dumps({"marked": False, "note": "실행 기록할 승인이 없다"}, ensure_ascii=False))
