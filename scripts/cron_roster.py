@@ -27,7 +27,8 @@ ROOT = os.path.dirname(HERE)
 DIGEST_DIR = os.path.join(ROOT, "state", "cron_digest")
 FIRST_SEEN = os.path.join(ROOT, "state", "cron_roster_first_seen.json")
 # 다이제스트에 결과를 남길 필요가 없는 내부 크론(하네스 자체 운영).
-INTERNAL_CRONS = {"orchestrator-autorecover", "heartbeat", "daily-cron-digest", "daily-harness-health"}
+INTERNAL_CRONS = {"orchestrator-autorecover", "heartbeat", "daily-cron-digest", "daily-harness-health",
+                   "approval-executor"}
 HOME = os.path.expanduser("~")
 DEF_GLOBS = [
     os.path.join(HOME, "workspace", "cron.d", "**", "*.md"),
