@@ -239,6 +239,19 @@ c.commit(); c.close()
 rc, out, _ = run(root12, "approval_gate.py", "check", "deploy", "/tmp/x")
 check("취소된 승인은 되살아나지 않는다", rc == 2 and '"approved": false' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
 
+# 12-a) merge 대상 표기가 달라도 같은 PR 로 정규화한다(중복 질문 방지)
+root12d = make_tree()
+c = sqlite3.connect(os.path.join(root12d, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER, executed_at INTEGER, exec_result TEXT)""")
+c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at,answered_at) "
+          "values('CANON','merge','PR-77','t','answered','승인',0,0)")
+c.commit(); c.close()
+rc, out, _ = run(root12d, "approval_gate.py", "check", "merge", "PR-77-reuse")
+check("merge 대상 뒤 설명이 붙어도 같은 승인을 본다", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
+
 # 13-a) 원장에 행이 없어도 브리지에 답이 온 같은 대상 질문이 있으면 그 답을 재사용한다(중복 질문 방지)
 root12c = make_tree()
 c = sqlite3.connect(os.path.join(root12c, "state", "keyring.db"))
