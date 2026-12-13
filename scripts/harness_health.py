@@ -303,7 +303,13 @@ def main() -> int:
                           "checker_failed": checker_failed}, ensure_ascii=False))
         return 1 if checker_failed else 0
 
-    date = time.strftime("%Y-%m-%d")
+    # 날짜는 승관님 시간대(Asia/Seoul) 기준이다. UTC 로 찍으면 KST 아침 실행이 전날로 보인다.
+    try:
+        from datetime import datetime as _dt
+        from zoneinfo import ZoneInfo
+        date = _dt.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d")
+    except Exception:
+        date = time.strftime("%Y-%m-%d")
     if not findings:
         print(f"# 🩺 하네스 점검 {date}\n\n이상 없음. 프로세스·결과·DB·적체 모두 정상.")
         sm = roster_summary()
