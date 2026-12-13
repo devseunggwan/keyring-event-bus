@@ -261,15 +261,17 @@ def check_pending_approvals() -> None:
         err = (it.get("last_error") or "")
         attempts = int(it.get("attempts") or 0)
         reason = err.split("|")[0].strip() or "자동 실행 불가"
-        if attempts >= max_attempts or "exhausted" in err:
+        # '재시도를 포기했다'는 판단은 **시도 횟수**로만 한다. last_error 문자열로 판단하면
+        # note --append 로 같은 낱말이 붙은 것도 한도 소진처럼 보고된다(2026-12-13 지적).
+        if attempts >= max_attempts:
             add("warn", "approval",
                 f"승인났지만 자동 실행이 멈춤: {it['kind']} {it['target']} — {reason}",
-                f"실행기가 재시도를 포기했다(한도 {max_attempts}회). 사람이 풀어 줘야 한다")
+                f"실행기가 재시도를 포기했다({attempts}/{max_attempts}회). 사람이 풀어 줘야 한다")
             continue
         if "blocked" in err or "awaiting" in err:
             add("warn", "approval",
                 f"승인났지만 실행이 막힘: {it['kind']} {it['target']} — {reason}",
-                "사람이 풀어 줘야 한다(리뷰·브랜치 보호 등). 실행기는 다음 회에 다시 시도한다")
+                f"사람이 풀어 줘야 한다(리뷰·브랜치 보호 등). 실행기는 다음 회에 다시 시도한다({attempts}/{max_attempts})")
             continue
         add("warn", "approval",
             f"승인됐는데 {mins}분째 실행 안 됨: {it['kind']} {it['target']} ({it['decision']})",
