@@ -97,6 +97,7 @@ CREATE TABLE IF NOT EXISTS results (
     "offset"             INTEGER NOT NULL,
     status               TEXT,
     summary              TEXT,
+    detail               TEXT,
     received_at          TEXT,
     delivered_channel    TEXT,
     delivered_message_id TEXT,
@@ -193,7 +194,7 @@ def _ensure_columns(conn: sqlite3.Connection) -> None:
     """results 테이블에 전달 재시도용 컬럼이 없으면 더한다(기존 DB 마이그레이션)."""
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(results)").fetchall()}
     for col, decl in (("delivered_at", "INTEGER"), ("deliver_attempts", "INTEGER DEFAULT 0"),
-                      ("last_error", "TEXT")):
+                      ("last_error", "TEXT"), ("detail", "TEXT")):
         if col not in cols:
             conn.execute(f"ALTER TABLE results ADD COLUMN {col} {decl}")
 
@@ -387,14 +388,18 @@ def dispatched_merged_with_legacy(conn: sqlite3.Connection, legacy_path: str) ->
 # ---------------------------------------------------------------- results
 def add_result(conn: sqlite3.Connection, task_id: str, partition: str, offset: int,
                status: str | None = None, summary: str | None = None,
-               received_at: str | None = None) -> bool:
-    """결과 원장에 한 줄 추가. (partition, offset) PK 로 멱등 — 이미 있으면 False."""
+               received_at: str | None = None, detail: str | None = None) -> bool:
+    """결과 원장에 한 줄 추가. (partition, offset) PK 로 멱등 — 이미 있으면 False.
+
+    `detail` 은 긴 보고 본문이다(#59). 재생 시에도 summary 뒤에 그대로 이어 붙일 수 있게
+    원장에 함께 남긴다(토픽 24h 만료 뒤 DB 재생 경로가 상세를 잃지 않게).
+    """
     with write_tx(conn):
         try:
             conn.execute(
-                'INSERT INTO results(task_id, partition, "offset", status, summary, received_at) '
-                "VALUES (?,?,?,?,?,?)",
-                (task_id, str(partition), int(offset), status, summary, received_at))
+                'INSERT INTO results(task_id, partition, "offset", status, summary, detail, '
+                'received_at) VALUES (?,?,?,?,?,?,?)',
+                (task_id, str(partition), int(offset), status, summary, detail, received_at))
             return True
         except sqlite3.IntegrityError:
             return False

@@ -264,7 +264,8 @@ def _mirror_offsets(state: dict) -> None:
             traceback.print_exc()
 
 
-def _ledger_land(part: str, offset: int, tid: str, status: str | None, summary: str | None) -> bool:
+def _ledger_land(part: str, offset: int, tid: str, status: str | None, summary: str | None,
+                 detail: str | None = None) -> bool:
     """results 원장에 (partition,offset) 로 1줄 INSERT. 성공(신규 or 이미있음)=True.
 
     False 는 DB 오류다 — 이 경우 오프셋을 전진시키지 않고 다음 폴에서 재시도한다.
@@ -275,7 +276,7 @@ def _ledger_land(part: str, offset: int, tid: str, status: str | None, summary: 
     import state_db
     try:
         state_db.add_result(RESULT_LEDGER, tid, str(part), int(offset),
-                            status=status, summary=summary,
+                            status=status, summary=summary, detail=detail,
                             received_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
         return True
     except Exception as e:  # noqa: BLE001
@@ -1095,19 +1096,37 @@ def _split_text_on_boundary(text: str, limit: int) -> list[str]:
     return parts
 
 
+def _compose_result_body(summary: str, detail: str | None) -> str:
+    """결과 embed 본문 = summary 뒤에 detail(긴 보고)을 이어 붙인다(#59, 순수).
+
+    detail 이 없으면 summary 그대로(하위호환). 둘 다 있으면 빈 줄 하나로 구분한다.
+    """
+    summary = summary or ""
+    if not detail or not isinstance(detail, str) or not detail.strip():
+        return summary
+    if not summary.strip():
+        return detail
+    return summary.rstrip() + "\n\n" + detail.strip()
+
+
 def _build_result_embeds(status: str | None, needs_user: bool, title: str,
                          body: str, fields: list[dict] | None = None,
-                         ts: str | None = None) -> list[list[dict]]:
+                         ts: str | None = None,
+                         detail: str | None = None) -> list[list[dict]]:
     """결과 하나를 embed 메시지 묶음으로 만든다(순수).
 
     반환: [[embed, ...], ...] — 바깥 리스트는 '메시지' 단위. 한 메시지 합계가
     EMBED_TOTAL_LIMIT 을 넘으면 다음 메시지로 넘긴다. 식별 footer 는 메시지마다,
     timestamp 는 마지막 embed 에만.
+
+    `detail`(#59): 긴 보고 본문. summary 뒤에 이어 붙여 같은 description 으로 흘려보낸다.
+    4096자를 넘으면 기존 `_split_text_on_boundary` 가 여러 embed 로 나눈다.
     """
     key = _result_status_key(status, needs_user)
     color = _status_color(key)
     fields = fields or []
     title = (title or "")[:EMBED_TITLE_LIMIT]
+    body = _compose_result_body(body, detail)
     chunks = _split_text_on_boundary(_format_summary(body), EMBED_DESC_LIMIT) or [""]
     stamp = ts or datetime.now(timezone.utc).isoformat()
 
@@ -1240,13 +1259,15 @@ def _build_result_fields(res: dict, meta: dict, is_suffix: bool,
 
 
 def _result_plaintext_fallback(tid: str, status: str, summary: str,
-                               matched_key: str, is_suffix: bool) -> str:
+                               matched_key: str, is_suffix: bool,
+                               detail: str | None = None) -> str:
     """embed 생성이 실패했을 때 쓰는 기존 평문 형식(원문 유실 방지, 순수)."""
     icon = "✅" if status == "done" else ("⚠️" if status else "")
     header = f"{icon} **요청 처리 결과** ({tid})"
     if is_suffix:
         header += f"\n↳ 후속 결과 · 부모 요청: {matched_key}"
-    return f"{header}\n{(summary or '')[:1700]}\n\n확인하셨으면 아래 **확인** 버튼을 눌러 이 결과 메시지를 정리하세요.".strip()
+    body = _compose_result_body(summary, detail)
+    return f"{header}\n{body[:1700]}\n\n확인하셨으면 아래 **확인** 버튼을 눌러 이 결과 메시지를 정리하세요.".strip()
 
 
 def archive_thread(state: dict, tid: str) -> bool:
@@ -1611,8 +1632,10 @@ def _reply_result_sync(state: dict) -> None:
         # ④ 착지: DB(results) INSERT 가 성공해야만 이 레코드를 처리/오프셋 전진한다.
         #    전달이 실패해도 DB 에 남아 다음 폴·재생으로 재시도할 수 있다(토픽 24h 만료 무관).
         _sum0 = res.get("summary")
+        _detail0 = res.get("detail")
         if not _ledger_land(part, rec.get("offset", 0), tid, res.get("status"),
-                            _sum0 if isinstance(_sum0, str) else None):
+                            _sum0 if isinstance(_sum0, str) else None,
+                            _detail0 if isinstance(_detail0, str) else None):
             halted_parts.add(part)  # DB 오류 → 이 파티션 멈춤(오프셋 미전진), 다음 폴 재시도
             save_state(state)
             continue
@@ -1697,6 +1720,12 @@ def _reply_result_sync(state: dict) -> None:
             _summary_raw = res.get("status")
         summary = _summary_raw.strip() if isinstance(_summary_raw, str) else (
             "" if _summary_raw is None else str(_summary_raw))
+        # detail(#59): summary 뒤에 이어 붙이는 긴 보고 본문. 없으면 None(하위호환).
+        _detail_raw = res.get("detail")
+        detail = _detail_raw.strip() if isinstance(_detail_raw, str) else (
+            None if _detail_raw is None else str(_detail_raw).strip())
+        if detail == "":
+            detail = None
         status = res.get("status") or ""
         needs_user = res.get("needs_user") is True
         status_key = _result_status_key(status, needs_user)
@@ -1781,7 +1810,8 @@ def _reply_result_sync(state: dict) -> None:
         # embed 생성. 실패하면 기존 평문으로 폴백(원문 유실 방지).
         messages = None
         try:
-            messages = _build_result_embeds(status, needs_user, title, summary, fields)
+            messages = _build_result_embeds(status, needs_user, title, summary, fields,
+                                             detail=detail)
         except Exception as e:  # noqa: BLE001 — 어떤 실패든 평문 폴백
             print(f"result embed build failed {tid}: {e!r} — falling back to plaintext", flush=True)
             messages = None
@@ -1872,7 +1902,8 @@ def _reply_result_sync(state: dict) -> None:
         # 조각을 모두 되돌린 경우엔 평문(1700자 잘림)으로 대체하지 않고 다음 폴에서 embed
         # 전체를 다시 전달한다(#4). 그래야 오프셋이 잘린 내용 위로 전진하지 않는다.
         if not messages and not retained and not retryable:
-            content = _result_plaintext_fallback(tid, status, summary, matched_key, is_suffix)
+            content = _result_plaintext_fallback(tid, status, summary, matched_key, is_suffix,
+                                                 detail=detail)
             payload = {"content": content[:1900], "allowed_mentions": {"parse": []}}
             if ref:
                 payload["message_reference"] = ref
@@ -3522,6 +3553,8 @@ def _replay_undelivered(state: dict) -> None:
             continue
         payload = {"task_id": r.get("task_id"), "status": r.get("status"),
                    "summary": r.get("summary")}
+        if r.get("detail"):
+            payload["detail"] = r.get("detail")
         try:
             _deliver_one_result(state, part, off, payload)
         except Exception:

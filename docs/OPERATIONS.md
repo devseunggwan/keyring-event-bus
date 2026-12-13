@@ -38,6 +38,26 @@ The one manual step is creating the side chat: hooks have no chat tools, so the
 console is the only component that can do it. Everything about *what* to
 dispatch and *when* is decided by the bus.
 
+## Result payload
+
+A result published with `router.sh publish-result` is a JSON object. The two
+body fields are used differently, and the difference matters:
+
+| Field | Where it goes | What to put there |
+|-------|---------------|-------------------|
+| `summary` | The Discord thread title (truncated to ~60 chars) and the first line of the embed description | A short one-line takeaway — what was done |
+| `detail` | Appended after `summary` in the embed description, split across several embeds if it exceeds 4096 chars | The full long report — what changed, why, verification, remaining risks |
+
+Putting the long report only in `summary` means the thread shows just the short
+takeaway: `summary` doubles as the title source, so a short summary silently
+drops the detail. When a task has a real report to deliver, keep `summary`
+short and put the body in `detail`. `detail` is optional — a result without it
+behaves exactly as before.
+
+`publish-result` prints a warning to stderr when `status=done`, `summary` is
+under 200 characters, and no `detail` is given. It does not block the publish;
+it only makes the thin report visible so it can be fixed.
+
 ## Lanes
 
 | Lane | Handling |
