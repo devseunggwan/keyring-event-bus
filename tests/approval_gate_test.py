@@ -239,6 +239,20 @@ c.commit(); c.close()
 rc, out, _ = run(root12, "approval_gate.py", "check", "deploy", "/tmp/x")
 check("취소된 승인은 되살아나지 않는다", rc == 2 and '"approved": false' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
 
+# 13) 오래된(질문 생성 후 TTL 초과) 미실행 승인은 만료돼 새 실행을 통과시키지 않는다
+root12b = make_tree()
+c = sqlite3.connect(os.path.join(root12b, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER, executed_at INTEGER, exec_result TEXT)""")
+old_ts = int(__import__("time").time()) - (48 * 3600)
+c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at,answered_at) "
+          "values('STALE','deploy','/tmp/stale','t','answered','승인',?,?)", (old_ts, old_ts))
+c.commit(); c.close()
+rc, out, _ = run(root12b, "approval_gate.py", "check", "deploy", "/tmp/stale")
+check("TTL 지난 미실행 승인은 통과시키지 않는다", rc == 2 and '"approved": false' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
+
 # 13) mark_executed 는 표기가 달라도 실행 기록을 남긴다
 root13 = make_tree()
 c = sqlite3.connect(os.path.join(root13, "state", "keyring.db"))
