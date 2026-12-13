@@ -84,6 +84,21 @@ def test_result_idempotent():
     check("③ results 행 1개", 1, n)
 
 
+def test_result_detail_column():
+    """#59: results 원장이 detail(긴 보고)을 함께 저장·복원한다."""
+    d = tempfile.mkdtemp()
+    conn = state_db.init_db(path=os.path.join(d, "k.db"))
+    state_db.add_result(conn, "req-DET", "0", 9, status="done", summary="요약",
+                        detail="상세 본문", received_at="2026-12-13T00:00:00+0900")
+    row = conn.execute('SELECT summary, detail FROM results WHERE "offset"=9').fetchone()
+    rows = state_db.undelivered_results(conn)
+    got = [r for r in rows if r.get("offset") == 9]
+    conn.close()
+    check("#59 detail 저장", "상세 본문", row["detail"] if row else None)
+    check("#59 undelivered_results 에 detail 포함", "상세 본문",
+          got[0]["detail"] if got else None)
+
+
 def test_status_merge_keeps_previous():
     d = tempfile.mkdtemp()
     conn = state_db.init_db(path=os.path.join(d, "k.db"))
@@ -130,6 +145,7 @@ def main():
     test_concurrent_writes()
     test_lock_expiry()
     test_result_idempotent()
+    test_result_detail_column()
     test_status_merge_keeps_previous()
     test_migration_idempotent()
     print("----")

@@ -7,6 +7,10 @@
 #   router.sh publish-decision '<json>'  결정 답을 orchestration.decisions 에 넣는다
 #   router.sh publish-request '<json>'   결정 질문을 orchestration.decision_requests 에 넣는다(디스코드 스레드로 게시됨)
 #   router.sh publish-result '<json>'    작업 결과를 orchestration.results 에 넣는다
+#       결과 스키마: task_id, status, summary, detail, needs_user, next_action, decisions ...
+#       · summary = 제목·요지(스레드 제목과 embed 첫 줄에 쓰인다). 짧게.
+#       · detail  = 긴 보고 본문. summary 뒤에 이어 붙어 Discord 스레드에 전부 실린다
+#                   (4096자 넘으면 여러 embed 로 나뉜다). 상세는 여기에 넣어라.
 #   router.sh ask '<json>'               결정 질문을 v2 필드로 올린다(request_id 자동 생성, stdout 으로 id 출력)
 #   router.sh tail <topic> <n>           최근 n개 읽기
 #   router.sh count <topic>              전체 레코드 수

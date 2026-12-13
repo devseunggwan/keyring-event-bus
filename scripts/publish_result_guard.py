@@ -69,6 +69,8 @@ def _fingerprint(res: dict) -> str:
     payload = {
         "status": _norm_status(res),
         "summary": (res.get("summary") or "") if isinstance(res.get("summary"), str) else "",
+        # detail(#59): 상세만 다른 결과가 순수 중복으로 오판돼 버려지지 않게 지문에 넣는다.
+        "detail": (res.get("detail") or "") if isinstance(res.get("detail"), str) else "",
         "needs_user": res.get("needs_user") is True,
         "decisions": res.get("decisions") or [],
     }
@@ -147,7 +149,31 @@ def _decide(res: dict) -> tuple[int, str]:
     return ALLOW, f"first done for {tid} — allow"
 
 
+SHORT_SUMMARY_LIMIT = 200
+
+
+def _warn_thin_detail(res: dict) -> None:
+    """done 인데 summary 가 짧고 detail 도 없으면 경고만 남긴다(#59, 차단하지 않음).
+
+    기존 호출(요약만 보내던 흐름)을 깨지 않기 위해 exit code 는 바꾸지 않는다.
+    상세 보고가 조용히 버려지는 사고(승관님 "디스코드는 대충")를 눈에 띄게 하는 게 목적이다.
+    """
+    if not _is_done(_norm_status(res)):
+        return
+    summary = res.get("summary") if isinstance(res.get("summary"), str) else ""
+    detail = res.get("detail") if isinstance(res.get("detail"), str) else ""
+    if len(summary.strip()) < SHORT_SUMMARY_LIMIT and not detail.strip():
+        print(
+            "publish-result WARNING: status=done but summary is short "
+            f"({len(summary.strip())} chars < {SHORT_SUMMARY_LIMIT}) and no `detail` field. "
+            "Put the long report in `detail` — otherwise the Discord thread only shows the "
+            "short summary.",
+            file=sys.stderr,
+        )
+
+
 def cmd_check(res: dict) -> int:
+    _warn_thin_detail(res)
     code, why = _decide(res)
     if code == DUPLICATE:
         print(f"publish-result guard: SKIP duplicate — {why}", file=sys.stderr)

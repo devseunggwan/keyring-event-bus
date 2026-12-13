@@ -282,5 +282,29 @@ r_chunks = db._split_text_on_boundary(r_src, 200)
 r_joined = "".join(r_chunks)
 ok("R 들여쓰기 코드 줄 보존", "    indented_code()" in r_joined, repr(r_joined[-60:]))
 
+# ---- S. detail 필드: summary 뒤에 이어 붙는다(#59, 하위호환) ----
+s_none = db._build_result_embeds("done", False, "✅ 결과", "한 줄 요약.")
+check("S detail 없음 → 본문=summary", "한 줄 요약.", s_none[0][0]["description"])
+s_both = db._build_result_embeds("done", False, "✅ 결과", "한 줄 요약.", detail="상세 보고서 본문입니다.")
+check("S detail 있음 → summary 뒤에 이어짐",
+      "한 줄 요약.\n\n상세 보고서 본문입니다.", s_both[0][0]["description"])
+ok("S detail 포함", "상세 보고서 본문입니다." in s_both[0][0]["description"])
+s_only = db._build_result_embeds("done", False, "✅ 결과", "", detail="상세만 있음.")
+check("S summary 빈 값 + detail → detail 그대로", "상세만 있음.", s_only[0][0]["description"])
+big_detail = " ".join(f"항목{i}번째 줄입니다." for i in range(800))
+s_big = db._build_result_embeds("done", False, "✅ 결과", "요약", detail=big_detail)
+ok("S 긴 detail → 여러 embed", sum(len(m) for m in s_big) >= 2, len(s_big))
+ok("S 긴 detail 모든 description 4096자 이하",
+   all(len(e.get("description") or "") <= db.EMBED_DESC_LIMIT for m in s_big for e in m))
+joined_desc = "".join(e.get("description") or "" for m in s_big for e in m)
+ok("S 긴 detail 글자 보존(중복·유실 없음)",
+   joined_desc.replace("\n", "").replace(" ", "").count("항목") == 800,
+   joined_desc.count("항목"))
+check("S _compose detail 없음 → summary", "요약", db._compose_result_body("요약", None))
+check("S _compose 둘 다 → 개행 구분", "요약\n\n상세", db._compose_result_body("요약", "상세"))
+check("S _compose 공백 detail → summary", "요약", db._compose_result_body("요약", "   "))
+fb_detail = db._result_plaintext_fallback("req-1", "done", "요약", "req-1", False, detail="상세 본문")
+ok("S 평문 폴백에 detail 포함", "상세 본문" in fb_detail, fb_detail[:120])
+
 print(f"\n{pass_n} passed, {fail_n} failed")
 sys.exit(1 if fail_n else 0)

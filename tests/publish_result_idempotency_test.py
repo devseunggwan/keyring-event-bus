@@ -37,6 +37,14 @@ def _run(tmp, action, res):
     return r.returncode
 
 
+def _run_full(tmp, action, res):
+    env = dict(os.environ)
+    env["KEYRING_BUS_ROOT"] = tmp
+    env["KEYRING_DB_PATH"] = os.path.join(tmp, "state", "keyring.db")
+    return subprocess.run([sys.executable, GUARD, action, json.dumps(res)],
+                          capture_output=True, env=env, text=True)
+
+
 def test_first_done_allowed():
     with tempfile.TemporaryDirectory() as tmp:
         rc = _run(tmp, "check", {"task_id": "req-A", "status": "done"})
@@ -121,6 +129,46 @@ def test_identical_done_still_blocked_after_change():
 
 
 
+def test_detail_change_republished():
+    """#59: summary 가 같아도 detail 이 다르면 다른 결과 → 재발행 통과."""
+    with tempfile.TemporaryDirectory() as tmp:
+        r1 = {"task_id": "req-D1", "status": "done", "summary": "same", "detail": "first detail"}
+        r2 = {"task_id": "req-D1", "status": "done", "summary": "same", "detail": "second detail"}
+        _run(tmp, "commit", r1)
+        rc = _run(tmp, "check", r2)
+        check("#59 detail changed → allow (0)", 0, rc)
+        _run(tmp, "commit", r2)
+        rc2 = _run(tmp, "check", r2)
+        check("#59 identical detail again → skip (10)", 10, rc2)
+
+
+def test_thin_summary_warns_without_detail():
+    """#59: done + 짧은 summary + detail 없음 → 경고는 남기되 발행은 허용."""
+    with tempfile.TemporaryDirectory() as tmp:
+        r = _run_full(tmp, "check", {"task_id": "req-W1", "status": "done", "summary": "짧음"})
+        check("#59 thin summary → allow (0)", 0, r.returncode)
+        check("#59 thin summary → stderr warning", True,
+              "WARNING" in r.stderr and "detail" in r.stderr)
+
+
+def test_thin_summary_with_detail_no_warn():
+    """#59: detail 이 있으면 짧은 summary 라도 경고하지 않는다."""
+    with tempfile.TemporaryDirectory() as tmp:
+        r = _run_full(tmp, "check", {"task_id": "req-W2", "status": "done",
+                                     "summary": "짧음", "detail": "긴 상세 보고"})
+        check("#59 summary+detail → allow (0)", 0, r.returncode)
+        check("#59 summary+detail → no warning", True, "WARNING" not in r.stderr)
+
+
+def test_long_summary_no_detail_no_warn():
+    """#59: summary 자체가 충분히 길면 detail 없어도 경고하지 않는다."""
+    with tempfile.TemporaryDirectory() as tmp:
+        r = _run_full(tmp, "check", {"task_id": "req-W3", "status": "done",
+                                     "summary": "가" * 250})
+        check("#59 long summary → allow (0)", 0, r.returncode)
+        check("#59 long summary → no warning", True, "WARNING" not in r.stderr)
+
+
 test_first_done_allowed()
 test_duplicate_done_blocked()
 test_done_then_needs_user_allowed()
@@ -130,6 +178,10 @@ test_no_task_id_allowed()
 test_db_ledger_duplicate_blocked()
 test_same_task_changed_summary_republished()
 test_identical_done_still_blocked_after_change()
+test_detail_change_republished()
+test_thin_summary_warns_without_detail()
+test_thin_summary_with_detail_no_warn()
+test_long_summary_no_detail_no_warn()
 
 print("----")
 print(f"RESULT: pass={pass_n} fail={fail_n}")
