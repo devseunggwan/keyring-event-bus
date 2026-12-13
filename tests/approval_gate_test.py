@@ -239,6 +239,24 @@ c.commit(); c.close()
 rc, out, _ = run(root12, "approval_gate.py", "check", "deploy", "/tmp/x")
 check("취소된 승인은 되살아나지 않는다", rc == 2 and '"approved": false' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
 
+# 13-a) 원장에 행이 없어도 브리지에 답이 온 같은 대상 질문이 있으면 그 답을 재사용한다(중복 질문 방지)
+root12c = make_tree()
+c = sqlite3.connect(os.path.join(root12c, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER, executed_at INTEGER, exec_result TEXT)""")
+c.execute("CREATE TABLE IF NOT EXISTS bridge_state(name TEXT PRIMARY KEY, json TEXT, updated_at INTEGER)")
+c.execute("insert or replace into bridge_state(name,json) values('bridge',?)",
+          (json.dumps({"questions": {"approval-deploy-/tmp/reuse-1700000000": {"decision": "승인", "title": "t"}}}),))
+c.commit(); c.close()
+rc, out, _ = run(root12c, "approval_gate.py", "check", "deploy", "/tmp/reuse")
+check("원장에 없는 기존 질문 답을 재사용한다", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
+c = sqlite3.connect(os.path.join(root12c, "state", "keyring.db"))
+n = c.execute("select count(*) from approvals").fetchone()[0]
+c.close()
+check("재사용 시 중복 질문을 새로 만들지 않는다", n == 1, f"rows={n}")
+
 # 13) 오래된(질문 생성 후 TTL 초과) 미실행 승인은 만료돼 새 실행을 통과시키지 않는다
 root12b = make_tree()
 c = sqlite3.connect(os.path.join(root12b, "state", "keyring.db"))

@@ -273,6 +273,35 @@ def do_request(kind: str, target: str, title: str, detail: str, options: list[st
     return 0
 
 
+def find_unledgered_answer(kind: str, target: str) -> tuple[str, str] | None:
+    """원장(approvals)에 행이 없는데 브리지에는 이미 올라간 승인 질문이 있고 답까지 온 경우.
+
+    `router.sh ask` 로 직접 올린 질문은 approvals 에 기록되지 않는다. 그 상태에서 게이트가
+    check 를 부르면 같은 건에 질문을 또 올려 중복 스레드가 생긴다(2026-12-13 실사례).
+    task_id 규약 `approval-<kind>-<target>-<ts>` 로 같은 대상을 찾아 그 답을 쓴다.
+    """
+    prefix = f"approval-{kind}-"
+    cands = set(target_candidates(norm_target(target)))
+    for rid, q in (bridge_questions() or {}).items():
+        if not rid.startswith(prefix):
+            continue
+        body = rid[len(prefix):]
+        if "-" not in body:
+            continue
+        raw = body.rsplit("-", 1)[0]
+        if norm_target(raw) not in cands:
+            continue
+        # 브리지 항목은 `answered` 플래그 없이 decision 만 착지하는 경우가 많다
+        # (실제 DB: state=None, decision="승인"). decision 이 있으면 답으로 본다.
+        ans = norm(q.get("decision"))
+        if ans:
+            return rid, ans
+        ok, ans = answer_of(rid)
+        if ok and ans:
+            return rid, ans
+    return None
+
+
 # --------------------------------------------------------------- check
 def do_check(kind: str, target: str) -> int:
     target = norm_target(target)
@@ -321,6 +350,20 @@ def do_check(kind: str, target: str) -> int:
                               "note": "디스코드 스레드의 답을 기다리는 중 — 실행하지 않는다"},
                              ensure_ascii=False))
             return 2
+    # 원장에 행이 없어도 브리지에 이미 답이 온 같은 대상 질문이 있으면 그 답으로 승인한다
+    # (중복 스레드 방지). 원장에도 그 사실을 남겨 이후 조회가 같은 답을 보게 한다.
+    reused = find_unledgered_answer(kind, target)
+    if reused:
+        rid, ans = reused
+        c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,"
+                  "created_at,answered_at) values(?,?,?,?, 'answered', ?, ?, ?)",
+                  (rid, kind, target, "(기존 스레드 답 재사용)", ans, int(time.time()), int(time.time())))
+        c.commit()
+        c.close()
+        print(json.dumps({"approved": True, "request_id": rid, "decision": ans,
+                          "note": "원장에 없던 기존 질문의 답을 재사용했다(중복 질문 방지)"},
+                         ensure_ascii=False))
+        return 0
     c.close()
     if not target_is_real(kind, target):
         print(json.dumps({"approved": False, "request_id": None, "state": "unposted",
