@@ -247,6 +247,7 @@ def check_pending_approvals() -> None:
         sys.path.insert(0, HERE)
         import approval_gate
         items = approval_gate.pending_executions(older_than_secs=600)
+        max_attempts = approval_gate.MAX_ATTEMPTS
     except Exception as e:
         add("warn", "approval", f"승인 원장 조회 실패: {e}", "")
         return
@@ -254,6 +255,24 @@ def check_pending_approvals() -> None:
         return
     for it in items[:5]:
         mins = int(it.get("age_min") or 0)
+        # 세 경우를 갈라 말한다. ① 실행기가 재시도를 포기했다(한도 소진) ② 외부 요인으로 막혀
+        # 사람이 풀어야 한다(리뷰·브랜치 보호) ③ 아직 실행기가 돌 차례다. '막혔다'와 '재시도를
+        # 멈췄다'를 같은 문구로 뭉뚱그리면 실행기가 잠든 것처럼 읽힌다(2026-12-13 지적).
+        err = (it.get("last_error") or "")
+        attempts = int(it.get("attempts") or 0)
+        reason = err.split("|")[0].strip() or "자동 실행 불가"
+        # '재시도를 포기했다'는 판단은 **시도 횟수**로만 한다. last_error 문자열로 판단하면
+        # note --append 로 같은 낱말이 붙은 것도 한도 소진처럼 보고된다(2026-12-13 지적).
+        if attempts >= max_attempts:
+            add("warn", "approval",
+                f"승인났지만 자동 실행이 멈춤: {it['kind']} {it['target']} — {reason}",
+                f"실행기가 재시도를 포기했다({attempts}/{max_attempts}회). 사람이 풀어 줘야 한다")
+            continue
+        if "blocked" in err or "awaiting" in err:
+            add("warn", "approval",
+                f"승인났지만 실행이 막힘: {it['kind']} {it['target']} — {reason}",
+                f"사람이 풀어 줘야 한다(리뷰·브랜치 보호 등). 실행기는 다음 회에 다시 시도한다({attempts}/{max_attempts})")
+            continue
         add("warn", "approval",
             f"승인됐는데 {mins}분째 실행 안 됨: {it['kind']} {it['target']} ({it['decision']})",
             "approval_executor.py 가 자동 실행한다(merge/deploy). delete·external-send 는 사람이 처리")
@@ -293,7 +312,13 @@ def main() -> int:
                           "checker_failed": checker_failed}, ensure_ascii=False))
         return 1 if checker_failed else 0
 
-    date = time.strftime("%Y-%m-%d")
+    # 날짜는 승관님 시간대(Asia/Seoul) 기준이다. UTC 로 찍으면 KST 아침 실행이 전날로 보인다.
+    try:
+        from datetime import datetime as _dt
+        from zoneinfo import ZoneInfo
+        date = _dt.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d")
+    except Exception:
+        date = time.strftime("%Y-%m-%d")
     if not findings:
         print(f"# 🩺 하네스 점검 {date}\n\n이상 없음. 프로세스·결과·DB·적체 모두 정상.")
         sm = roster_summary()
