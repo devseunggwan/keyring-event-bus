@@ -93,6 +93,14 @@ def check_missing_results() -> None:
 
 
 # 3) 고아 결과
+def _has_meaningful_result(rec: dict) -> bool:
+    """결과 본문에 실제로 쓸 내용이 있는지. 빈 문자열·None 만 있으면 잡음이다."""
+    res = rec.get("result")
+    if isinstance(res, dict):
+        return any(v not in (None, "", [], {}) for v in res.values())
+    return bool(res)
+
+
 def check_orphans() -> None:
     p = os.path.join(ROOT, "state", "orphan_results.jsonl")
     if not os.path.exists(p):
@@ -119,7 +127,9 @@ def check_orphans() -> None:
             if tid.startswith(("test-", "e2e-", "probe-", "smoke-", "audit-", "verify-")):
                 continue
             # task_id 도 결과 본문도 없는 빈 레코드는 라우팅 실패가 아니라 잡음이다.
-            if not tid and not (rec.get("result") or {}):
+            # 키가 있는 것만으로 통과시키면 {"task_id": "", "status": null, "summary": null}
+            # 같은 빈 껍데기 레코드가 경보로 잡힌다 — 값이 모두 비었는지로 판단한다.
+            if not tid and not _has_meaningful_result(rec):
                 continue
             today_n += 1
     except Exception:
