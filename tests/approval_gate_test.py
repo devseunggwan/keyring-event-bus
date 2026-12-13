@@ -270,6 +270,36 @@ c.commit(); c.close()
 rc, out, _ = run(root12e, "approval_gate.py", "check", "merge", "PR-88")
 check("이미 실행된 승인은 재사용되지 않는다", '"approved": true' not in out.replace("'", '"'), f"rc={rc} {out[:200]}")
 
+# 12-c) "Merge and deploy" 답은 배포 승인을 승계하고, "Merge only" 는 승계하지 않는다
+root12f = make_tree()
+c = sqlite3.connect(os.path.join(root12f, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER, executed_at INTEGER, exec_result TEXT)""")
+c.execute("CREATE TABLE IF NOT EXISTS bridge_state(name TEXT PRIMARY KEY, json TEXT, updated_at INTEGER)")
+c.commit(); c.close()
+_prev_db = os.environ.get("APPROVAL_DB")
+os.environ["APPROVAL_DB"] = os.path.join(root12f, "state", "keyring.db")
+try:
+    _spec = __import__("importlib.util", fromlist=["util"]).spec_from_file_location(
+        "ag_inh", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "approval_gate.py"))
+    _ag = __import__("importlib.util", fromlist=["util"]).module_from_spec(_spec)
+    _spec.loader.exec_module(_ag)
+    check("'Merge and deploy' 는 배포 포함", _ag.decision_grants_deploy("Merge and deploy") is True)
+    check("'Merge only' 는 배포 미포함", _ag.decision_grants_deploy("Merge only") is False)
+    _r = _ag.inherit_deploy_approval("approval-merge-PR-77-1", "Merge and deploy", "/tmp/dep77")
+    check("배포 승인을 승계한다", bool(_r), str(_r))
+    _r2 = _ag.inherit_deploy_approval("approval-merge-PR-77-1", "Merge and deploy", "/tmp/dep77")
+    check("승계는 중복 생성하지 않는다", _r == _r2, f"{_r} vs {_r2}")
+    _r3 = _ag.inherit_deploy_approval("approval-merge-PR-78-1", "Merge only", "/tmp/dep78")
+    check("'Merge only' 는 배포를 승계하지 않는다", _r3 is None, str(_r3))
+finally:
+    if _prev_db is None:
+        os.environ.pop("APPROVAL_DB", None)
+    else:
+        os.environ["APPROVAL_DB"] = _prev_db
+
 # 13-a) 원장에 행이 없어도 브리지에 답이 온 같은 대상 질문이 있으면 그 답을 재사용한다(중복 질문 방지)
 root12c = make_tree()
 c = sqlite3.connect(os.path.join(root12c, "state", "keyring.db"))
