@@ -24,6 +24,15 @@ DB="$TROOT/state/keyring.db"
 STATUS="$(sqlite3 "$DB" "SELECT status FROM tasks WHERE task_id='task-status-1'" 2>/dev/null | head -1)"
 check "record_dispatch 가 status=dispatched 기록" "dispatched" "$STATUS"
 
+# 1-b) 모르는 플래그는 위치 인자로 흘러가지 않고 거부된다(2026-12-13 실사례: --task).
+UNK="$(KEYRING_BUS_ROOT="$TROOT" python3 "$RECORD" --verified --task task-unk-1 chat-unk-1 2>&1)"
+case "$UNK" in
+  *unknown_flag*) check "모르는 플래그 거부" "yes" "yes" ;;
+  *) check "모르는 플래그 거부" "yes" "no: $UNK" ;;
+esac
+BADROW="$(sqlite3 "$DB" "SELECT count(*) FROM tasks WHERE task_id='--task'" 2>/dev/null | head -1)"
+check "거부된 호출은 행을 만들지 않는다" "0" "$BADROW"
+
 # 이후 scan 테스트용 jsonl 을 DB 레코드로부터 만든다(scan 은 파일 입력 모드로 돈다).
 ROW="$TROOT/state/dispatched.jsonl"
 sqlite3 "$DB" "SELECT json_object('task_id',task_id,'chat_id',chat_id,'status',status,'dispatched_at',dispatched_at,'verified',json('true')) FROM tasks WHERE task_id='task-status-1'" > "$ROW" 2>/dev/null

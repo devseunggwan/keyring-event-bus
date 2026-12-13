@@ -110,6 +110,13 @@ def main() -> int:
             lane = args[i + 1] if i + 1 < len(args) else ""
             i += 2
             continue
+        if a.startswith("-"):
+            # 모르는 플래그를 위치 인자로 흘리면 task_id 자리에 플래그가 들어가
+            # 엉뚱한 행이 기록된다(2026-12-13 실사례: `--task` → task_id="--task").
+            print(json.dumps({"recorded": False, "reason": "unknown_flag", "flag": a,
+                              "hint": "usage: --verified <task_id> <chat_id> [--lane L] [--note ...]"},
+                             ensure_ascii=False))
+            return 2
         rest.append(a)
         i += 1
 
