@@ -16,30 +16,11 @@
 #   scripts/deploy.sh --repo <dir> --target <dir>
 set -euo pipefail
 
-# ── 승인 게이트(2026-12-12 승관님 "무조건 디스코드 스레드로") ─────────────────
-# 배포는 되돌리기 어려운 행동이라 디스코드 스레드 승인 없이는 실행하지 않는다.
-# --check(프리플라이트)·--rollback(장애 복구)은 승인 대상이 아니다.
-# praxis 원칙: 게이트에는 에이전트가 붙일 수 있는 우회 스위치를 두지 않는다.
-# 범위 밖으로 두는 것(--check 프리플라이트, --rollback 장애 복구)만 예외다.
-# 소스(source)해서 함수만 쓰는 경우(테스트)는 실행이 아니다 — 게이트 대상 아님.
-if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-case " $* " in
-  *" --check "*|*" --rollback "*) ;;
-  *)
-    TARGET_KEY="${KEYRING_DEPLOY_TARGET:-$HOME/workspace/orchestrator}"
-    if ! python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/approval_gate.py" \
-          check deploy "$TARGET_KEY" >/tmp/keyring_approval_deploy.json 2>&1; then
-      echo "배포 차단: 디스코드 스레드 승인이 없습니다." >&2
-      cat /tmp/keyring_approval_deploy.json >&2 || true
-      echo "승인 질문은 q-keyring 스레드에 올렸습니다. 답이 오면 다시 실행하세요." >&2
-      exit 2
-    fi
-    ;;
-esac
-fi
-
 REPO="${KEYRING_DEPLOY_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+# 게이트(approval_gate.py)는 대상 경로를 realpath 로 정규화해 승인을 찾는다. 배포도
+# 같은 값을 써야 `~/workspace/orchestrator` 승인이 다른 트리에 쓰이지 않는다(리뷰 지적).
 TARGET="${KEYRING_DEPLOY_TARGET:-$HOME/workspace/orchestrator}"
+TARGET="$(python3 -c 'import os,sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$TARGET")"
 REF="origin/main"
 MODE="deploy"           # deploy | check | rollback
 SNAP_ROOT_NAME="state/deploy" # $TARGET/state/deploy (런타임 영역, .gitignore 대상)
@@ -55,13 +36,32 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --ref)       REF="${2:?}"; shift 2 ;;
     --repo)      REPO="${2:?}"; shift 2 ;;
-    --target)    TARGET="${2:?}"; shift 2 ;;
+    --target)    TARGET="${2:?}"
+                 TARGET="$(python3 -c 'import os,sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$TARGET")"
+                 shift 2 ;;
     --check)     MODE="check"; shift ;;
     --rollback)  MODE="rollback"; shift ;;
     -h|--help)   sed -n '2,20p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *)           die "알 수 없는 인자: $1" ;;
   esac
 done
+
+# ── 승인 게이트(2026-12-12 승관님 "무조건 디스코드 스레드로") ─────────────────
+# 배포는 되돌리기 어려운 행동이라 디스코드 스레드 승인 없이는 실행하지 않는다.
+# 게이트는 **인자를 다 읽은 뒤** 확정된 TARGET 하나로만 건다. 예전엔 인자 파싱 전에
+# env 값으로만 검사해서 `--target <다른 트리>` 가 승인을 건너뛸 수 있었다(리뷰 지적).
+# --check(프리플라이트)·--rollback(장애 복구)은 승인 대상이 아니다.
+# praxis 원칙: 게이트에는 에이전트가 붙일 수 있는 우회 스위치를 두지 않는다.
+# 소스(source)해서 함수만 쓰는 경우(테스트)는 실행이 아니다 — 게이트 대상 아님.
+if [[ "${BASH_SOURCE[0]}" == "${0}" && "$MODE" == "deploy" ]]; then
+  if ! python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/approval_gate.py" \
+        check deploy "$TARGET" >/tmp/keyring_approval_deploy.json 2>&1; then
+    echo "배포 차단: 디스코드 스레드 승인이 없습니다." >&2
+    cat /tmp/keyring_approval_deploy.json >&2 || true
+    echo "승인 질문은 q-keyring 스레드에 올렸습니다. 답이 오면 다시 실행하세요." >&2
+    exit 2
+  fi
+fi
 
 SNAP_DIR="$TARGET/$SNAP_ROOT_NAME"
 CUR_SHA_FILE="$SNAP_DIR/current_sha"
@@ -325,7 +325,7 @@ case "$MODE" in
       log "배포 성공 — $NEW_SHA 기동·헬스체크 통과 (prev=$PREV_SHA, force=$local_force)"
       # 실행 원장: 승인된 배포가 실제로 끝났음을 남긴다.
       python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/approval_gate.py" \
-        done deploy "${TARGET_KEY:-${KEYRING_DEPLOY_TARGET:-$HOME/workspace/orchestrator}}" \
+        done deploy "$TARGET" \
         --result "deploy ok $NEW_SHA" >/dev/null 2>&1 || true
       exit 0
     else
