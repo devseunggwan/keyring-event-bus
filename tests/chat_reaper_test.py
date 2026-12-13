@@ -274,6 +274,41 @@ with tempfile.TemporaryDirectory() as tmp:
     check("(o) pruning: closed 채팅 결과 제거", False, "req-closed" in keys)
     check("(o) pruning: 열린 채팅 결과 보존", True, "req-open" in keys)
 
+# (p) 최근 배분된 채팅은 done 이어도 정리하지 않는다(2026-12-13 실사례)
+from datetime import datetime as _dt, timedelta as _td
+_now = _dt.now(reaper.KST)
+_res = {"t1": {"status": "done", "needs_user": False, "chat_id": "chat-P"}}
+_recs = {"t1": {"task_id": "t1", "chat_id": "chat-P",
+                "dispatched_at": (_now - _td(hours=3)).isoformat()},
+         "t2": {"task_id": "t2", "chat_id": "chat-P",
+                "dispatched_at": (_now - _td(minutes=5)).isoformat()}}
+_r, _h = reaper.classify(_res, _recs, {"chat-P": ["t1", "t2"]}, set(), set(),
+                     recent_window_secs=7200)
+_ok = not _r and any(x["reason"].startswith("recent-dispatch:") or
+                     x["reason"].startswith("active-task:") for x in _h)
+check("(p) 최근 배분 → 정리 보류", True, _ok)
+
+# (q) reopened 기록은 closed 로 읽지 않는다
+import tempfile as _tf, os as _os, subprocess as _sp
+_d = _tf.mkdtemp()
+_cl = _os.path.join(_d, "chat_closed.jsonl")
+with open(_cl, "w") as _f:
+    _f.write(json.dumps({"chat_id": "chat-R", "status": "reopened"}) + "\n")
+    _f.write(json.dumps({"chat_id": "chat-C", "status": "closed"}) + "\n")
+_code = (
+    "import sys, os; sys.path.insert(0, 'scripts');"
+    "import chat_reaper as r;"
+    "c = r.closed_chats();"
+    "print('OK' if ('chat-R' not in c and 'chat-C' in c) else 'BAD:'+str(c))"
+)
+_env = dict(_os.environ, CHAT_REAPER_CHAT_CLOSED_FILE=_cl,
+            CHAT_REAPER_STATE_DIR=_d)
+_q = _sp.run([sys.executable, "-c", _code], capture_output=True, text=True,
+             cwd=_os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))),
+             env=_env)
+_ok2 = "OK" in (_q.stdout or "")
+check("(q) reopened 는 closed 아님", True, _ok2)
+
 print("----")
 print(f"pass={passed} fail={failed}")
 if failed:

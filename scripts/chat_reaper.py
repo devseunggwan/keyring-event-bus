@@ -88,6 +88,9 @@ READY_LOG = os.path.join(STATE, "chat_reap_ready.jsonl")
 RESULTS_TOPIC = os.environ.get("CHAT_REAPER_RESULTS_TOPIC", "orchestration.results")
 BROKERS = os.environ.get("RPK_BROKERS", "127.0.0.1:9092")
 KST = timezone(timedelta(hours=9))
+# 이 시간 안에 새 작업이 배분된 채팅은 정리하지 않는다. 결과가 done 이어도 후속 지시가
+# 방금 들어왔을 수 있다(2026-12-13 실사례). 기본 2시간.
+RECENT_DISPATCH_WINDOW_SECS = float(os.environ.get("REAPER_RECENT_DISPATCH_SECS", str(2 * 3600)))
 
 # 절대 지우면 안 되는 채팅
 PROTECTED_CHATS = {
@@ -219,6 +222,12 @@ def build_dispatch_index() -> tuple[dict, dict]:
 
 
 def closed_chats() -> set:
+    """이미 정리된 chat_id 집합.
+
+    **`reopened` 기록은 빼야 한다.** 후속 작업이 다시 배분돼 정리를 취소한 채팅을
+    closed 로 계속 읽으면, 그 채팅은 영원히 정리 대상에서 빠진다(2026-12-13 실사례:
+    chat 775202e0 — closed 기록 뒤 reopened 로 정정됐는데도 closed 로 남아 있었다).
+    """
     s = set()
     for line in _iter_lines(CLOSED):
         try:
@@ -226,8 +235,12 @@ def closed_chats() -> set:
         except Exception:
             continue
         cid = r.get("chat_id")
-        if cid:
-            s.add(cid)
+        if not cid:
+            continue
+        if (r.get("status") or "").strip().lower() == "reopened":
+            s.discard(cid)
+            continue
+        s.add(cid)
     return s
 
 
@@ -278,8 +291,36 @@ def _active_tasks(chat_id: str, chat_to_tasks: dict, task_to_rec: dict,
     return active
 
 
+def _recently_dispatched(chat_id: str, task_to_rec: dict, window_secs: float) -> str | None:
+    """그 채팅에 최근 window 안에 배분된 task 가 있으면 그 task_id 를 돌려준다.
+
+    왜: 결과가 done 이어도 그 채팅에서 **방금** 새 작업이 시작됐을 수 있다(후속 지시).
+    리퍼가 dispatched 스냅샷만 보면 살아 있는 대화를 '정리해도 됨'으로 올린다
+    (2026-12-13 실사례: 헌책 조사 채팅에 후속 답이 배분된 직후 ready 판정).
+    """
+    now = datetime.now(KST)
+    newest = None
+    for tid, rec in task_to_rec.items():
+        if rec.get("chat_id") != chat_id:
+            continue
+        ts = rec.get("dispatched_at") or rec.get("dispatched_ts")
+        if not ts:
+            continue
+        try:
+            t = datetime.fromisoformat(str(ts))
+        except Exception:
+            continue
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=KST)
+        age = (now - t).total_seconds()
+        if 0 <= age < window_secs:
+            if newest is None or age < newest[0]:
+                newest = (age, tid)
+    return newest[1] if newest else None
+
+
 def classify(results_store: dict, task_to_rec: dict, chat_to_tasks: dict,
-             already_closed: set, closed_tasks: set):
+             already_closed: set, closed_tasks: set, recent_window_secs: float = 0):
     """순수 판정 로직. (ready, held) 를 돌려준다. 브로커·파일 없이 테스트 가능.
 
     results_store : 지금까지 결과가 발행된 모든 task {task_id: {status,needs_user,chat_id}}
@@ -323,6 +364,14 @@ def classify(results_store: dict, task_to_rec: dict, chat_to_tasks: dict,
                          "reason": f"active-task:{active[0]}",
                          "active_tasks": active})
             continue
+
+        # 방금 새 작업이 배분된 채팅은 아직 살아 있다 — 정리하지 않는다.
+        if recent_window_secs > 0:
+            hot = _recently_dispatched(chat_id, task_to_rec, recent_window_secs)
+            if hot:
+                held.append({"task_id": tid, "chat_id": chat_id, "status": status,
+                             "reason": f"recent-dispatch:{hot}", "active_tasks": [hot]})
+                continue
 
         ready.append({"task_id": tid, "chat_id": chat_id, "status": status,
                       "reason": "done" + (" (test)" if is_test(tid) else "")})
@@ -388,7 +437,8 @@ def main() -> int:
             offs[part] = nxt
 
     ready, held = classify(results_store, task_to_rec, chat_to_tasks,
-                           already_closed, closed_tasks)
+                           already_closed, closed_tasks,
+                           recent_window_secs=RECENT_DISPATCH_WINDOW_SECS)
 
     # 안전 규칙(이중 방어): 같은 chat_id 가 ready 와 held 에 동시에 나오면 held 로 강등.
     held_chats = {h["chat_id"] for h in held if h.get("chat_id")}
