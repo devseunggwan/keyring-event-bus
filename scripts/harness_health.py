@@ -247,6 +247,7 @@ def check_pending_approvals() -> None:
         sys.path.insert(0, HERE)
         import approval_gate
         items = approval_gate.pending_executions(older_than_secs=600)
+        max_attempts = approval_gate.MAX_ATTEMPTS
     except Exception as e:
         add("warn", "approval", f"승인 원장 조회 실패: {e}", "")
         return
@@ -254,15 +255,21 @@ def check_pending_approvals() -> None:
         return
     for it in items[:5]:
         mins = int(it.get("age_min") or 0)
-        # 실행기가 이미 손을 뗀 건(재시도 소진·외부 차단)은 "안 돌고 있다"가 아니라
-        # "사람이 풀어 줘야 한다"이다. 문구를 갈라 오해를 막는다.
+        # 세 경우를 갈라 말한다. ① 실행기가 재시도를 포기했다(한도 소진) ② 외부 요인으로 막혀
+        # 사람이 풀어야 한다(리뷰·브랜치 보호) ③ 아직 실행기가 돌 차례다. '막혔다'와 '재시도를
+        # 멈췄다'를 같은 문구로 뭉뚱그리면 실행기가 잠든 것처럼 읽힌다(2026-12-13 지적).
         err = (it.get("last_error") or "")
         attempts = int(it.get("attempts") or 0)
-        if attempts >= 3 or "exhausted" in err or "blocked" in err or "awaiting" in err:
-            reason = err.split("|")[0].strip() or "자동 실행 불가"
+        reason = err.split("|")[0].strip() or "자동 실행 불가"
+        if attempts >= max_attempts or "exhausted" in err:
             add("warn", "approval",
                 f"승인났지만 자동 실행이 멈춤: {it['kind']} {it['target']} — {reason}",
-                "사람이 풀어 줘야 한다(리뷰·브랜치 보호 등). 실행기는 재시도하지 않는다")
+                f"실행기가 재시도를 포기했다(한도 {max_attempts}회). 사람이 풀어 줘야 한다")
+            continue
+        if "blocked" in err or "awaiting" in err:
+            add("warn", "approval",
+                f"승인났지만 실행이 막힘: {it['kind']} {it['target']} — {reason}",
+                "사람이 풀어 줘야 한다(리뷰·브랜치 보호 등). 실행기는 다음 회에 다시 시도한다")
             continue
         add("warn", "approval",
             f"승인됐는데 {mins}분째 실행 안 됨: {it['kind']} {it['target']} ({it['decision']})",
