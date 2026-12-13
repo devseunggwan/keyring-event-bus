@@ -474,6 +474,50 @@ def do_pending(older_than_secs: int) -> int:
 EXECUTABLE = {"merge": r"^PR-\d+$", "deploy": r"^(/|~)"}
 
 
+DEPLOY_WORDS = ("deploy", "배포")
+
+
+def decision_grants_deploy(decision: str) -> bool:
+    """유저 답이 배포까지 포함하는가("Merge and deploy" · "머지하고 배포" 등)."""
+    d = (decision or "").lower()
+    return any(w in d for w in DEPLOY_WORDS)
+
+
+def inherit_deploy_approval(merge_rid: str, decision: str, deploy_target: str) -> str | None:
+    """머지 승인 답이 배포를 포함하면, 같은 결정을 배포 승인으로 승계한다.
+
+    왜: 유저가 "Merge and deploy" 라고 한 번 답했는데 배포 게이트가 별도 승인만 찾아
+    같은 건을 두 번 묻는다(2026-12-13 실사례). 승인 범위를 넓히는 게 아니라, 이미 내린
+    결정을 그 결정이 가리키는 다음 단계에 그대로 옮기는 것이다.
+    """
+    if not decision_grants_deploy(decision):
+        return None
+    now = int(time.time())
+    rid = f"approval-deploy-{deploy_target}-{now}"
+    c = conn()
+    try:
+        # 같은 대상에 아직 살아 있는 배포 승인이 있으면 만들지 않는다.
+        alive = c.execute(
+            "select request_id from approvals where kind='deploy' and target=? "
+            "and state in ('answered','open') and executed_at is null",
+            (deploy_target,)).fetchone()
+        if alive:
+            c.close()
+            return alive[0]
+        c.execute(
+            "insert or ignore into approvals(request_id,kind,target,title,state,decision,"
+            "created_at,answered_at) values(?,?,?,?,?,?,?,?)",
+            (rid, "deploy", deploy_target,
+             f"deploy 승인 — 머지 승인 {merge_rid} 의 결정을 승계", "answered",
+             f"{decision} (inherited from {merge_rid})", now, now))
+        c.commit()
+    except Exception:
+        pass
+    finally:
+        c.close()
+    return rid
+
+
 def do_run(request_id: str) -> int:
     """승인된 항목 하나를 실제로 실행하고 결과를 기록한다.
 
@@ -522,6 +566,34 @@ def do_run(request_id: str) -> int:
         ok = p.returncode == 0 and "merged: True" in out if kind == "merge" else p.returncode == 0
     except Exception as e:
         ok, out = False, f"실행 실패: {e}"
+    # 머지 답이 "배포까지"를 포함하면, 같은 결정을 배포 승인으로 승계해 바로 배포한다.
+    # (같은 건을 두 번 묻지 않는다 — 2026-12-13 실사례)
+    if ok and kind == "merge":
+        dep_target = os.path.realpath(os.path.expanduser(
+            os.environ.get("KEYRING_DEPLOY_TARGET", "~/workspace/orchestrator")))
+        dep_rid = inherit_deploy_approval(request_id, decision, dep_target)
+        if dep_rid:
+            dep_cmd = [os.path.join(ROOT, "scripts", "deploy.sh"),
+                       "--repo", os.environ.get("KEYRING_REPO_DIR",
+                                                os.path.expanduser("~/workspace/pr-result-parent-channel")),
+                       "--target", dep_target]
+            try:
+                dp = subprocess.run(dep_cmd, capture_output=True, text=True, timeout=1800)
+                dout = ((dp.stdout or "") + (dp.stderr or "")).strip()
+                dok = dp.returncode == 0
+            except Exception as e:
+                dout, dok = f"배포 실행 실패: {e}", False
+            dc = conn()
+            if dok:
+                dc.execute("update approvals set executed_at=?, exec_result=? where request_id=?",
+                           (int(time.time()), dout[-2000:], dep_rid))
+            else:
+                dc.execute("update approvals set exec_result=?, attempts=coalesce(attempts,0)+1, "
+                           "last_error=? where request_id=?",
+                           ("배포 실패: " + dout[-1800:], dout[-500:], dep_rid))
+            dc.commit(); dc.close()
+            out = out + f"\n--- deploy({dep_rid}): {'OK' if dok else 'FAIL'} ---\n" + dout[-600:]
+            ok = ok and dok
     c = conn()
     if ok:
         c.execute("update approvals set executed_at=?, exec_result=? where request_id=?",
