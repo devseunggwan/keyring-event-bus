@@ -54,6 +54,10 @@ def _is_pathlike(t: str) -> bool:
     return bool(t) and (t.startswith(("~", "/")) or os.sep in t)
 
 
+import re
+_MERGE_TARGET_RE = re.compile(r"^PR-(\d+)(?:[-_ ].*)?$")
+
+
 def norm_target(target: str) -> str:
     """같은 대상이 `~/x` 와 `/home/hatch/x` 로 다르게 들어와 별개 요청이 되던 문제를 막는다.
 
@@ -65,6 +69,12 @@ def norm_target(target: str) -> str:
     """
     raw = target or ""
     if not _is_pathlike(raw):
+        # merge 대상은 `PR-<번호>` 하나로 고정한다. `PR-53-reuse` 처럼 뒤에 설명을 붙이면
+        # merge_pr.sh 가 보는 `PR-53` 과 다른 키가 돼, 게이트가 매번 못 찾고 같은 PR 에
+        # 질문을 계속 새로 올린다(2026-12-13 실사례: PR-53 승인 스레드 3개).
+        m = _MERGE_TARGET_RE.match(raw.strip().upper())
+        if m:
+            return f"PR-{m.group(1)}"
         return raw.strip()
     try:
         return os.path.realpath(os.path.expanduser(raw))
