@@ -293,6 +293,12 @@ def do_check(kind: str, target: str) -> int:
         if state == "answered" and (stored or "").strip():
             if executed_at_of(c, rid) is not None:
                 continue  # 실행 완료된 승인 — 다음 후보를 본다
+            # 승인도 무기한 유효하지 않다. 질문을 만든 지 TTL 을 넘긴 답은 그 시점의 의사로 보고
+            # 만료 처리한다. 하루 전 배포 승인이 오늘 배포를 통과시킨 사례(2026-12-13)의 구멍.
+            if created and (time.time() - created) > TTL_SECS:
+                c.execute("update approvals set state='expired' where request_id=?", (rid,))
+                c.commit()
+                continue
             c.close()
             print(json.dumps({"approved": True, "request_id": rid, "decision": stored},
                              ensure_ascii=False))
