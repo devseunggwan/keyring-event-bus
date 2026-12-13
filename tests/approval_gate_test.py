@@ -252,6 +252,24 @@ c.commit(); c.close()
 rc, out, _ = run(root12d, "approval_gate.py", "check", "merge", "PR-77-reuse")
 check("merge 대상 뒤 설명이 붙어도 같은 승인을 본다", rc == 0 and '"approved": true' in out.replace("'", '"'), f"rc={rc} {out[:200]}")
 
+# 12-b) 이미 실행된 승인은 재사용 후보에서 제외한다(PR #50 구멍 재발 방지)
+root12e = make_tree()
+c = sqlite3.connect(os.path.join(root12e, "state", "keyring.db"))
+c.execute("""CREATE TABLE IF NOT EXISTS approvals(
+    request_id TEXT PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL,
+    title TEXT, state TEXT NOT NULL, decision TEXT,
+    created_at INTEGER, answered_at INTEGER, executed_at INTEGER, exec_result TEXT)""")
+c.execute("CREATE TABLE IF NOT EXISTS bridge_state(name TEXT PRIMARY KEY, json TEXT, updated_at INTEGER)")
+_now = int(__import__("time").time())
+c.execute("insert or replace into approvals(request_id,kind,target,title,state,decision,created_at,answered_at,executed_at,exec_result) "
+          "values('approval-merge-PR-88-1','merge','PR-88','t','answered','Merge and deploy',?,?,?,'merged ok')",
+          (_now - 60, _now - 60, _now - 30))
+c.execute("insert or replace into bridge_state(name,json) values('bridge',?)",
+          (json.dumps({"questions": {"approval-merge-PR-88-1": {"decision": "Merge and deploy", "answered": True}}}),))
+c.commit(); c.close()
+rc, out, _ = run(root12e, "approval_gate.py", "check", "merge", "PR-88")
+check("이미 실행된 승인은 재사용되지 않는다", '"approved": true' not in out.replace("'", '"'), f"rc={rc} {out[:200]}")
+
 # 13-a) 원장에 행이 없어도 브리지에 답이 온 같은 대상 질문이 있으면 그 답을 재사용한다(중복 질문 방지)
 root12c = make_tree()
 c = sqlite3.connect(os.path.join(root12c, "state", "keyring.db"))

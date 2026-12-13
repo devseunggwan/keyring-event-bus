@@ -283,6 +283,18 @@ def do_request(kind: str, target: str, title: str, detail: str, options: list[st
     return 0
 
 
+def ledger_executed(request_id: str) -> bool:
+    """그 승인이 이미 실행됐는가(원장 기준). 재사용 판단에서 실행분을 걸러낸다."""
+    try:
+        c = conn()
+        row = c.execute("select executed_at from approvals where request_id=?",
+                        (request_id,)).fetchone()
+        c.close()
+        return bool(row and row[0] is not None)
+    except Exception:
+        return False
+
+
 def find_unledgered_answer(kind: str, target: str) -> tuple[str, str] | None:
     """원장(approvals)에 행이 없는데 브리지에는 이미 올라간 승인 질문이 있고 답까지 온 경우.
 
@@ -300,6 +312,10 @@ def find_unledgered_answer(kind: str, target: str) -> tuple[str, str] | None:
             continue
         raw = body.rsplit("-", 1)[0]
         if norm_target(raw) not in cands:
+            continue
+        # **이미 실행된 승인은 재사용하지 않는다.** 이 검사가 없으면 실행 완료된 답을 다시
+        # 채택해, 어제 승인 하나로 오늘 실행이 통과하던 구멍(PR #50)이 되살아난다.
+        if ledger_executed(rid):
             continue
         # 브리지 항목은 `answered` 플래그 없이 decision 만 착지하는 경우가 많다
         # (실제 DB: state=None, decision="승인"). decision 이 있으면 답으로 본다.
