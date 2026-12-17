@@ -33,14 +33,20 @@ if systemctl is-active --quiet "$UNIT" 2>/dev/null; then
 fi
 
 # seastar cannot read the cgroup v2 memory.max file inside this VM, so it sizes
-# itself from host RAM and gets OOM-killed by the runtime-cell cap (~2.97GB).
-# Pin shards and memory explicitly; keep overprovisioned for a shared VM.
+# itself from host RAM and gets OOM-killed by the runtime-cell cap.
+# The runtime cell cap varies between deployments (observed ~1.29-1.38GiB);
+# a 1200M reservation leaves no room for the bridge, browser tasks and the
+# agent itself, so Redpanda was OOM-killed repeatedly. Actual RSS with these
+# settings is ~180MB. Keep the reservation well under the cell cap and let the
+# environment override it when a larger cell is available.
+#   REDPANDA_SMP     shards (default 1)
+#   REDPANDA_MEMORY  memory reservation (default 512M)
 systemd-run --unit="$UNIT" --collect --quiet \
   --property=StandardOutput=append:"$LOG" \
   --property=StandardError=append:"$LOG" \
   --property=Restart=no \
   /opt/redpanda/bin/redpanda --redpanda-cfg "$CFG" \
-  --smp 2 --memory 1200M \
+  --smp "${REDPANDA_SMP:-1}" --memory "${REDPANDA_MEMORY:-512M}" \
   --reserve-memory=0M --overprovisioned --unsafe-bypass-fsync=true --lock-memory=false
 
 # systemd 유닛의 MainPID 를 pidfile 에 남겨 기존 점검 경로와 호환한다.
