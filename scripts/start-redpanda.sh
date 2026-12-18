@@ -54,12 +54,21 @@ systemctl show -p MainPID --value "$UNIT" > "$PIDFILE" 2>/dev/null || true
 echo "started systemd unit $UNIT pid $(cat "$PIDFILE" 2>/dev/null)"
 
 # ready 대기 (최대 60초)
-for _ in $(seq 1 60); do
-  if timeout 5 rpk cluster health 2>/dev/null | grep -q "Healthy:.*true"; then
+# rpk 를 1초 간격으로 띄우면 그 자체가 이 셀의 메모리를 압박해 OOM 을 부른다
+# (rpk 한 번에 ~12MB anon + ~48MB shm, 2026-12-17 관측). 그래서 가벼운 HTTP
+# readiness 엔드포인트를 넉넉한 간격으로 확인한다. ADMIN_API 가 다르면 rpk 로
+# 한 번만 확인하는 경로로 물러난다.
+ADMIN_API="${REDPANDA_ADMIN_API:-127.0.0.1:9644}"
+for _ in $(seq 1 30); do
+  if timeout 3 curl -sf "http://${ADMIN_API}/v1/status/ready" >/dev/null 2>&1; then
     echo "healthy"
     exit 0
   fi
-  sleep 1
+  sleep 2
 done
+if timeout 10 rpk cluster health 2>/dev/null | grep -q "Healthy:.*true"; then
+  echo "healthy"
+  exit 0
+fi
 echo "started but not healthy yet; see $LOG" >&2
 exit 1
