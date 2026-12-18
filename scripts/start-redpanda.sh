@@ -16,20 +16,34 @@ export RPK_BROKERS="127.0.0.1:9092"
 # pidfile 검사: PID 재사용으로 무관한 프로세스가 같은 번호를 잡으면 kill -0 이
 # 통과해 레드판다가 죽어 있는데도 "이미 실행 중"으로 건너뛰는 일이 있었다
 # (2026-12-06 05:36, pidfile 1758 이 다른 프로세스에 재사용됨).
+# A pidfile only records a PID; it does not prove Redpanda is serving. On
+# 2026-12-19 02:05 the pidfile pointed at a dead PID, the guard printed
+# "already running", exit 0 was returned, and start-all.sh reported success
+# with Redpanda down. Treat readiness as the authority: only skip startup when
+# the admin readiness endpoint actually answers.
+ADMIN_API="${REDPANDA_ADMIN_API:-127.0.0.1:9644}"
+_ready() { timeout 3 curl -sf "http://${ADMIN_API}/v1/status/ready" >/dev/null 2>&1; }
+_ready_wait() { for _ in 1 2 3; do _ready && return 0; sleep 1; done; return 1; }
+
+if systemctl is-active --quiet "$UNIT" 2>/dev/null; then
+  if _ready_wait; then
+    echo "already running systemd unit $UNIT"
+    exit 0
+  fi
+  echo "systemd unit $UNIT active but not ready; restarting"
+  systemctl stop "$UNIT" 2>/dev/null || true
+  for _ in $(seq 1 10); do systemctl is-active --quiet "$UNIT" || break; sleep 1; done
+fi
+
 if [[ -f "$PIDFILE" ]]; then
   _pid="$(cat "$PIDFILE" 2>/dev/null || true)"
   if [[ -n "$_pid" ]] && kill -0 "$_pid" 2>/dev/null \
-     && tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null | grep -q redpanda; then
+     && tr '\0' ' ' < "/proc/$_pid/cmdline" 2>/dev/null | grep -q redpanda && _ready_wait; then
     echo "already running pid $_pid"
     exit 0
   fi
   echo "removing stale pidfile $_pid"
   rm -f "$PIDFILE"
-fi
-
-if systemctl is-active --quiet "$UNIT" 2>/dev/null; then
-  echo "already running systemd unit $UNIT"
-  exit 0
 fi
 
 # seastar cannot read the cgroup v2 memory.max file inside this VM, so it sizes
@@ -58,8 +72,7 @@ echo "started systemd unit $UNIT pid $(cat "$PIDFILE" 2>/dev/null)"
 # (rpk 한 번에 ~12MB anon + ~48MB shm, 2026-12-17 관측). 그래서 가벼운 HTTP
 # readiness 엔드포인트를 넉넉한 간격으로 확인한다. ADMIN_API 가 다르면 rpk 로
 # 한 번만 확인하는 경로로 물러난다.
-ADMIN_API="${REDPANDA_ADMIN_API:-127.0.0.1:9644}"
-for _ in $(seq 1 30); do
+for _ in $(seq 1 "${REDPANDA_READY_ATTEMPTS:-30}"); do
   if timeout 3 curl -sf "http://${ADMIN_API}/v1/status/ready" >/dev/null 2>&1; then
     echo "healthy"
     exit 0
