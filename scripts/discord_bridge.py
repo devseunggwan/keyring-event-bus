@@ -1768,6 +1768,9 @@ def _reply_result_sync(state: dict) -> None:
                     offs[part] = nxt
                     save_state(state)
                     continue
+                # 다시 연 스레드가 결과 답장 뒤 cleanup_threads 에서 또 접히도록 cleaned 를 내린다.
+                # (cleaned=True 로 남으면 늦은 결과를 받은 스레드가 영영 열린 채 남는다.)
+                q_meta["cleaned"] = False
                 print(f"reopened archived question thread {target_ch} for late result {tid}", flush=True)
             elif from_questions:
                 # 결정 질문인데 스레드 자체가 없다(옛 기록) → 답장할 곳이 없다. 로그만.
@@ -2541,6 +2544,13 @@ def sweep_parent_channel(state: dict, bot_id: str | None, force: bool = False) -
         )
         if not (m.get("type") == 18 or OUR_MARK.match(content) or is_our_embed):
             continue
+        if m.get("type") == 18:
+            # 스레드 스타터(앵커) 메시지. 스레드는 지우지 않고 아카이브만 하므로, 앵커를 지우면
+            # 채널에서 그 스레드로 들어갈 입구가 사라진다. 스레드가 정말 없는(404) 고아 앵커만
+            # 지운다.
+            tcode, _ = api("GET", f"/channels/{mid}")
+            if tcode != 404:
+                continue
         try:
             created_ms = (int(mid) >> 22) + 1420070400000
         except Exception:
@@ -2619,15 +2629,26 @@ def sweep_orphan_threads(state: dict, ch: str, force: bool = False) -> None:
         return
     threads = data.get("threads") or []
     known = set()
-    for meta in (state.get("questions") or {}).values():
-        if meta.get("thread_id"):
-            known.add(str(meta["thread_id"]))
+    cleaned_q: dict[str, str] = {}
+    for rid, meta in (state.get("questions") or {}).items():
+        if not meta.get("thread_id"):
+            continue
+        tid = str(meta["thread_id"])
+        if meta.get("cleaned"):
+            # 이미 정리(아카이브)한 질문 스레드. 늦은 답장·다른 스크립트의 게시 등으로 Discord 가
+            # 다시 열어(unarchive) 버리면 cleanup_threads 는 cleaned 를 보고 건너뛰므로 영영
+            # 열린 채 남는다(2026-12-19 승관님 "스레드 완료했으면 좀 닫지?"). 활성으로 보이면
+            # 다시 접는다.
+            cleaned_q[tid] = rid
+        else:
+            known.add(tid)
     for th in (state.get("result_threads") or {}).values():
         known.add(str(th))
     for th in (state.get("orphan_threads") or {}).values():
         known.add(str(th))
     now = int(time.time())
     removed = 0
+    reclosed = 0
     skipped_other = 0
     for t in threads:
         pid = str(t.get("parent_id") or "")
@@ -2637,6 +2658,19 @@ def sweep_orphan_threads(state: dict, ch: str, force: bool = False) -> None:
         tid = str(t.get("id"))
         if tid in known:
             continue  # 추적 중(미답/진행) 스레드는 보존
+        if tid in cleaned_q:
+            # 최근(정리 유예 안) 글은 방금 다시 연 것일 수 있으니 그대로 둔다.
+            last_id = str(t.get("last_message_id") or tid)
+            try:
+                last_ms = (int(last_id) >> 22) + 1420070400000
+            except Exception:
+                last_ms = 0
+            if not force and last_ms and now - last_ms / 1000 < THREAD_CLEANUP_SECS:
+                continue
+            if archive_thread(state, tid):
+                reclosed += 1
+                print(f"re-archive cleaned question thread {tid} (question {cleaned_q[tid]})", flush=True)
+            continue
         try:
             created_ms = (int(tid) >> 22) + 1420070400000
         except Exception:
@@ -2645,7 +2679,8 @@ def sweep_orphan_threads(state: dict, ch: str, force: bool = False) -> None:
             continue
         archive_thread(state, tid)
         removed += 1
-    print(f"orphan thread sweep: archived {removed}, skipped {skipped_other} other-system", flush=True)
+    print(f"orphan thread sweep: archived {removed}, re-archived {reclosed}, "
+          f"skipped {skipped_other} other-system", flush=True)
 
 
 def resolve_index(meta: dict, idx: int) -> str:
@@ -3270,9 +3305,15 @@ class Bridge:
         # 1) 부모 채널: 사용자 글 → 새 요청 (중단·재개·중복 없는 durable 복구 스캔)
         self._sweep_parent_channel(ch)
         # 2) 우리가 만든 결정 스레드: 미답 스레드의 사용자 자유 문장 답 회수(백업)
-        code, data = api("GET", f"/channels/{ch}/threads/active")
+        #    Discord 에는 채널 단위 active threads 조회가 없다(`/channels/{id}/threads/active`
+        #    는 404). 길드 단위 엔드포인트를 부모 채널로 걸러 쓴다(2026-12-19: 이 404 때문에
+        #    백업 경로가 늘 비어 있어 스레드의 자유 문장 답이 회수되지 않았다).
+        guild = GUILD or self.state.get("guild_id")
+        code, data = (api("GET", f"/guilds/{guild}/threads/active") if guild else (0, None))
         if code == 200 and isinstance(data, dict):
             for t in data.get("threads", []):
+                if str(t.get("parent_id") or "") != str(ch):
+                    continue  # 다른 시스템/채널의 스레드
                 tid = t.get("id")
                 rid = self._thread_rid(tid) if tid else None
                 if not rid:
