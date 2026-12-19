@@ -102,6 +102,9 @@ python3 tests/result_delivery_robustness_test.py || fail=1
 echo "== thread fallback + UX K/G (pure, no broker)"
 python3 tests/thread_fallback_and_ux_kg_test.py || fail=1
 
+echo "== cleaned question threads re-close (pure, no broker)"
+python3 tests/thread_reclose_test.py || fail=1
+
 echo "== publish-result idempotency guard (pure, no broker)"
 python3 tests/publish_result_idempotency_test.py || fail=1
 
